@@ -65,6 +65,33 @@
     ./modeler.ps1 -TimeZone 'America/Chicago' -ModelName 'Contoso - Actuals'
 
 .NOTES
+    v0.22 (2026-12-02). THE EXPORT SAYS HOW THE COMPUTE WAS PAID FOR. A customer
+    with reservations got a report that showed none, and nothing in the export
+    could confirm or deny it. Three gaps, all in the cost pull:
+    (1) THE COST VIEW IS RECORDED. Each scope is asked for AmortizedCost and
+    falls back to ActualCost when the offer refuses it; until now the export
+    did not say which came back. The two read differently: in ActualCost a
+    reserved hour bills at zero on the VM and the purchase sits outside the
+    resource groups. rawdata.json gets costView (scope, view, and why
+    Amortized was refused when it was), and the console prints the split.
+    (2) BILLED HOURS AND PRICING MODEL PER VM. One more Cost Management query
+    per scope, Virtual Machines only, grouped by ResourceId and PricingModel
+    with cost and usage quantity: for every VM, how many hours billed and how
+    many dollars as OnDemand, Reservation, SavingsPlan or Spot. That is what
+    separates a reserved host from one that ran part of the month, which cost
+    alone cannot. rawdata.json gets costDetail and costDetailStatus; the
+    console prints compute by pricing model. Skip-safe like the discount
+    query: where an offer refuses the PricingModel grouping the query is
+    repeated by ResourceId alone (hours without the split), and a refusal of
+    both is recorded and changes nothing else.
+    (3) REFUSALS KEEP THEIR FULL MESSAGE. Cost Management answers an invalid
+    grouping with the list of valid ones; the 160-character trim cut that list
+    off. Refusals of the detail query are recorded untrimmed (to 900
+    characters) in costDetailStatus.
+    What this still cannot see: the reservation and savings plan INVENTORY and
+    its utilization. Those are bought at a billing scope outside the resource
+    groups; the customer supplies them.
+
     v0.21 (2026-09-16). WHAT THE FIRST 47-POOL CUSTOMER REPORT NEEDED AND THE
     TOOL COULD NOT GIVE IT. Seven changes, each from a gap found while turning
     that run into a cost model by hand:
@@ -456,7 +483,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = 'v0.21' # RELEASE RULE: bump modeler-avd/VERSION in the same commit
+$ScriptVersion = 'v0.22' # RELEASE RULE: bump modeler-avd/VERSION in the same commit
 # Windows PowerShell 5.1 compatibility: force TLS 1.2 (old .NET Framework
 # defaults can be lower and ARM/Log Analytics require 1.2), and no PS7-only
 # syntax anywhere in this file (?? / ?. / -AsPlainText / utf8NoBOM).
@@ -734,14 +761,70 @@ function Get-ActualCostRows {
 # across usage (the honest number for reserved customers); PAYG-type offers reject
 # it, so fall back to ActualCost. EXCEPT on 429: throttling is rate-based, not
 # cost-type-specific - asking for the other type just doubles the hammering.
+# v0.22: the result says WHICH view came back (view) and, on a fallback, why
+# Amortized was refused (amortizedRefused). The two views read differently and
+# the report downstream must not claim one nobody recorded.
 function Invoke-CostScope {
     param($Item)
     $filter = @(if ($Item.Kind -eq 'sub') { $Item.RGs } else { @() })
     try { $res = Get-ActualCostRows -Scope $Item.Scope -CostType 'AmortizedCost' -ResourceGroupFilter $filter } catch { $res = @{ ok = $false; status = "error: $($_.Exception.Message)" } }
-    if (-not $res.ok -and "$($res.status)" -notmatch '^HTTP 429') {
+    if ($res.ok) { $res.view = 'AmortizedCost' }
+    elseif ("$($res.status)" -notmatch '^HTTP 429') {
+        $refused = "$($res.status)"
         try { $res = Get-ActualCostRows -Scope $Item.Scope -CostType 'ActualCost' -ResourceGroupFilter $filter } catch { $res = @{ ok = $false; status = "error: $($_.Exception.Message)" } }
+        if ($res.ok) { $res.view = 'ActualCost'; $res.amortizedRefused = $refused }
     }
     return $res
+}
+
+# v0.22: BILLED HOURS AND PRICING MODEL PER VM. Cost alone cannot tell a reserved
+# host from a pay-as-you-go host that ran part of the month: both bill under
+# list. Hours can, and PricingModel says outright which dollars were OnDemand,
+# Reservation, SavingsPlan or Spot. Virtual Machines only (the hours of a disk
+# are not a question), in the same view the scope's cost came back in.
+# -WithPricingModel:$false is the fallback for offers that refuse that grouping.
+function Get-CostDetailRows {
+    param([string]$Scope, [string]$CostType = 'AmortizedCost', [string[]]$ResourceGroupFilter = @(), [bool]$WithPricingModel = $true)
+    $utcNow = [DateTime]::UtcNow
+    $firstOfThisMonth = [DateTime]::new($utcNow.Year, $utcNow.Month, 1, 0, 0, 0, [DateTimeKind]::Utc)
+    $lastMonthStart = $firstOfThisMonth.AddMonths(-1); $lastMonthEnd = $firstOfThisMonth.AddDays(-1)
+    $svcFilter = @{ dimensions = @{ name = 'ServiceName'; operator = 'In'; values = @('Virtual Machines') } }
+    $filter = if ($ResourceGroupFilter.Count -gt 0) { @{ and = @($svcFilter, @{ dimensions = @{ name = 'ResourceGroupName'; operator = 'In'; values = @($ResourceGroupFilter) } }) } } else { $svcFilter }
+    $grouping = @(@{ type = 'Dimension'; name = 'ResourceId' })
+    if ($WithPricingModel) { $grouping += @{ type = 'Dimension'; name = 'PricingModel' } }
+    $body = @{
+        type = $CostType; timeframe = 'Custom'
+        timePeriod = @{ from = $lastMonthStart.ToString('yyyy-MM-ddT00:00:00+00:00'); to = $lastMonthEnd.ToString('yyyy-MM-ddT23:59:59+00:00') }
+        dataset = @{
+            aggregation = @{ totalCost = @{ name = 'Cost'; function = 'Sum' }; totalQuantity = @{ name = 'UsageQuantity'; function = 'Sum' } }
+            grouping = $grouping
+            filter = $filter
+        }
+    } | ConvertTo-Json -Depth 10
+    $rows = @(); $nextUri = $null; $first = $true
+    while ($first -or $nextUri) {
+        if ($script:LastCostCallUtc -and $env:MODELER_FAST_RETRY -ne '1') {
+            $gapMs = ([DateTime]::UtcNow - $script:LastCostCallUtc).TotalMilliseconds
+            if ($gapMs -lt 1500) { Start-Sleep -Milliseconds ([int](1500 - $gapMs)) }
+        }
+        $script:LastCostCallUtc = [DateTime]::UtcNow
+        $resp = if ($nextUri) { Invoke-AzRestRetry -Method POST -Uri $nextUri -Payload $body -What 'Cost Management' }
+                else { Invoke-AzRestRetry -Method POST -Path "$Scope/providers/Microsoft.CostManagement/query?api-version=2023-03-01" -Payload $body -What 'Cost Management' }
+        if ($resp.StatusCode -ne 200) {
+            $msg = ''; try { $msg = "$((($resp.Content | ConvertFrom-Json).error.message))" } catch { $msg = "$($resp.Content)" }
+            if ($msg.Length -gt 900) { $msg = $msg.Substring(0, 900) + '...' }       # kept long: an invalid grouping answers with the list of valid ones
+            return @{ ok = $false; status = "HTTP $($resp.StatusCode) - $msg"; rows = @() }
+        }
+        $parsed = $resp.Content | ConvertFrom-Json
+        $cols = @($parsed.properties.columns.name)
+        $ci = [array]::IndexOf($cols, 'Cost'); $qi = [array]::IndexOf($cols, 'UsageQuantity'); $ri = [array]::IndexOf($cols, 'ResourceId'); $pi = [array]::IndexOf($cols, 'PricingModel')
+        if ($ci -lt 0 -or $qi -lt 0 -or $ri -lt 0 -or ($WithPricingModel -and $pi -lt 0)) { return @{ ok = $false; status = "unexpected columns: $($cols -join ',')"; rows = @() } }
+        foreach ($r in $parsed.properties.rows) {
+            $rows += [pscustomobject]@{ ResourceId = ("$($r[$ri])").ToLower(); PricingModel = $(if ($pi -ge 0) { "$($r[$pi])" } else { '' }); Cost = [double]$r[$ci]; Quantity = [double]$r[$qi] }
+        }
+        $nextUri = $parsed.properties.nextLink; $first = $false
+    }
+    return @{ ok = $true; rows = $rows }
 }
 
 # v0.21: EFFECTIVE RATES. The same Cost Management query, grouped by meter with
@@ -2027,6 +2110,7 @@ if (-not $SkipCosts -and -not $script:AuthBroken) {
         [void]$queue.Add(@{ Kind = 'sub'; Scope = "/subscriptions/$sub"; Sub = $sub; RGs = $rgs; Label = "subscription $sub ($($rgs.Count) resource group(s): $($rgs -join ', '))" })
     }
     $costOk = 0; $rgCovered = 0; $costSkipped = @(); $costStopped = $false
+    $costView = @()      # v0.22: one entry per scope that answered - which view, and why Amortized was refused when it was
     $deferred = New-Object System.Collections.ArrayList
     for ($pass = 1; $pass -le 2 -and -not $costStopped; $pass++) {
         if ($pass -eq 2) {
@@ -2051,6 +2135,7 @@ if (-not $SkipCosts -and -not $script:AuthBroken) {
             }
             if ($res.ok) {
                 $costOk++; $rgCovered += @($item.RGs).Count
+                $costView += [pscustomobject][ordered]@{ scope = $item.Scope; kind = $item.Kind; resourceGroups = @($item.RGs); view = "$($res.view)"; amortizedRefused = $(if ($res.amortizedRefused) { "$($res.amortizedRefused)" } else { $null }) }
                 foreach ($row in $res.rows) {
                     $costByResource[$row.ResourceId] = (Coalesce $costByResource[$row.ResourceId] 0) + $row.Cost
                     if (-not $costCurrency -and $row.Currency) { $costCurrency = $row.Currency }
@@ -2205,6 +2290,45 @@ if (-not $SkipCosts -and -not $script:AuthBroken) {
         Write-Info "Compare the ActualMo column against the Modeler's monthly cost per deployment after import. Actuals already include their current scaling behavior; the model is the Nerdio-run future."
     } elseif ($rgScopes.Count -gt 0 -and $costOk -eq 0) {
         Write-Warn2 "No cost data was retrievable from any scope - model output unaffected."
+    }
+    # ---- v0.22: which view the bill came back in; billed hours and pricing model per VM ----
+    $costDetail = @(); $costDetailStatus = @()
+    if (@($costView).Count -gt 0) {
+        $nAm = @($costView | Where-Object { $_.view -eq 'AmortizedCost' }).Count; $nAc = @($costView | Where-Object { $_.view -eq 'ActualCost' }).Count
+        if ($nAc -eq 0) { Write-Info "Cost view: AmortizedCost on all $nAm scope(s) - reservation and savings plan purchases are spread across the hours they covered." }
+        else {
+            Write-Warn2 "Cost view: ActualCost on $nAc of $($nAm + $nAc) scope(s) (AmortizedCost was refused there). In ActualCost a reserved or savings-plan hour bills at ZERO on the VM and the purchase sits outside these resource groups, so reserved hosts read as stopped. Recorded per scope in rawdata.json (costView)."
+            foreach ($cv in @($costView | Where-Object { $_.view -eq 'ActualCost' } | Select-Object -First 6)) { Write-Info "    ActualCost: $($cv.scope) - Amortized refused: $($cv.amortizedRefused)" }
+        }
+    }
+    if ($costByResource.Count -gt 0 -and -not $script:AuthBroken -and -not $costStopped) {
+        foreach ($cv in $costView) {
+            $dFilter = @(if ($cv.kind -eq 'sub') { $cv.resourceGroups } else { @() })
+            $how = 'ResourceId+PricingModel'; $pmRefused = $null
+            try { $dr = Get-CostDetailRows -Scope $cv.scope -CostType $cv.view -ResourceGroupFilter $dFilter -WithPricingModel $true } catch { $dr = @{ ok = $false; status = "error: $($_.Exception.Message)" } }
+            if (-not $dr.ok -and "$($dr.status)" -notmatch '^HTTP 429' -and -not (Test-CredError "$($dr.status)")) {
+                $pmRefused = "$($dr.status)"; $how = 'ResourceId'
+                try { $dr = Get-CostDetailRows -Scope $cv.scope -CostType $cv.view -ResourceGroupFilter $dFilter -WithPricingModel $false } catch { $dr = @{ ok = $false; status = "error: $($_.Exception.Message)" } }
+            }
+            if ($dr.ok) {
+                foreach ($row in $dr.rows) { $costDetail += [pscustomobject][ordered]@{ resourceId = $row.ResourceId; pricingModel = $(if ($row.PricingModel) { $row.PricingModel } else { $null }); cost = $row.Cost; quantity = $row.Quantity; view = $cv.view } }
+                $costDetailStatus += [pscustomobject][ordered]@{ scope = $cv.scope; view = $cv.view; grouping = $how; ok = $true; rows = @($dr.rows).Count; pricingModelRefused = $pmRefused }
+            } else {
+                $costDetailStatus += [pscustomobject][ordered]@{ scope = $cv.scope; view = $cv.view; grouping = $how; ok = $false; rows = 0; status = "$($dr.status)"; pricingModelRefused = $pmRefused }
+            }
+        }
+        $dOk = @($costDetailStatus | Where-Object { $_.ok }); $dBad = @($costDetailStatus | Where-Object { -not $_.ok })
+        if ($dOk.Count -gt 0) {
+            $vmWithHours = @($costDetail | Where-Object { $_.resourceId -match '/virtualmachines/' -and $_.quantity -gt 0 } | ForEach-Object { $_.resourceId } | Sort-Object -Unique).Count
+            Write-Ok "Billed hours pulled for $vmWithHours VM(s) in $($dOk.Count) scope(s) - what separates a discounted host from one that ran part of the month."
+            $withPm = @($costDetail | Where-Object { $_.pricingModel })
+            if ($withPm.Count -gt 0) {
+                $pmLine = @($withPm | Group-Object pricingModel | Sort-Object Name | ForEach-Object { $c = 0.0; $q = 0.0; foreach ($x in $_.Group) { $c += $x.cost; $q += $x.quantity }; "$($_.Name) $([Math]::Round($c, 2)) for $([Math]::Round($q)) h" }) -join '; '
+                Write-Ok "Compute by pricing model ($costCurrency, every VM in the session-host resource groups): $pmLine."
+                Write-Info "The reservation and savings plan INVENTORY and its utilization are bought at a billing scope outside these resource groups - ask for them (Cost Management > Reservations / Savings plans)."
+            } else { Write-Info "This offer does not return a pricing model per VM (grouping refused) - hours are recorded without the OnDemand / Reservation / SavingsPlan split." }
+        }
+        foreach ($b in ($dBad | Select-Object -First 4)) { Write-Info "Billed-hours query for $($b.scope) was refused ($($b.status)) - the cost model falls back to inferring hours from cost there." }
     }
     # ---- v0.21: effective rates vs retail -> the Azure agreement discount to enter ----
     $script:Discount = $null
@@ -2381,6 +2505,9 @@ try {
         costByResource = @($(if (Get-Variable -Name costByResource -ErrorAction SilentlyContinue) { $costByResource.Keys | ForEach-Object { [ordered]@{ resourceId = $_; cost = $costByResource[$_] } } } else { @() }))
         costSkipped = @($(if (Get-Variable -Name costSkipped -ErrorAction SilentlyContinue) { $costSkipped } else { @() }))
         costCurrency = $(if (Get-Variable -Name costCurrency -ErrorAction SilentlyContinue) { $costCurrency } else { $null })
+        costView = @($(if (Get-Variable -Name costView -ErrorAction SilentlyContinue) { $costView } else { @() }))
+        costDetail = @($(if (Get-Variable -Name costDetail -ErrorAction SilentlyContinue) { $costDetail } else { @() }))
+        costDetailStatus = @($(if (Get-Variable -Name costDetailStatus -ErrorAction SilentlyContinue) { $costDetailStatus } else { @() }))
         costAttribution = @($(if (Get-Variable -Name costAttribution -ErrorAction SilentlyContinue) { $costAttribution } else { @() }))
         costUnattributed = @($(if (Get-Variable -Name unattributedList -ErrorAction SilentlyContinue) { $unattributedList } else { @() }))
         telemetry = [ordered]@{

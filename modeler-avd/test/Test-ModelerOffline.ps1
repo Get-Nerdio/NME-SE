@@ -23,6 +23,7 @@ $poolB2Id = '/subscriptions/s1/resourcegroups/rg3/providers/microsoft.desktopvir
 $global:TenantCalls = 0      # v0.21: the first /tenants call dies with a transport error -> retried
 $global:HashWs1Calls = 0     # v0.21: the first per-user token query on ws1 dies with a transport error -> retried
 $global:MeterCalls = 0       # v0.21: meter-level (MeterId + UsageQuantity) cost queries
+$global:DetailCalls = 0      # v0.22: per-VM hours + pricing model (ResourceId [+ PricingModel] + UsageQuantity) cost queries
 
 # v0.15: storage is ledger-only, no prompts - nothing to mock for input.
 
@@ -152,6 +153,28 @@ function Invoke-AzRestMethod {
         $throttled = '{"error":{"message":"Too many requests. Please retry."}}'
         $isMeterQuery = $false
         try { $isMeterQuery = [bool](@((($Payload | ConvertFrom-Json).dataset.grouping) | Where-Object { $_.name -eq 'MeterId' }).Count -gt 0) } catch { }
+        # v0.22: the per-VM detail query (ResourceId [+ PricingModel], cost + UsageQuantity). Answered here so it
+        # never touches the counters the v0.19 throttling checks assert on. s1: split by pricing model (vm1 is
+        # part reserved, vm2 on a savings plan). rg-anf: the offer refuses the PricingModel grouping (with the
+        # long list of valid ones, which must survive untrimmed) and answers by ResourceId alone.
+        $pl = $null; try { $pl = $Payload | ConvertFrom-Json } catch { }
+        $gNames = @(); try { $gNames = @($pl.dataset.grouping | ForEach-Object { $_.name }) } catch { }
+        $costType = ''; try { $costType = "$($pl.type)" } catch { }
+        if (($gNames -contains 'ResourceId') -and $null -ne $pl.dataset.aggregation.totalQuantity) {
+            $global:DetailCalls++
+            $withPm = ($gNames -contains 'PricingModel')
+            if ($Path -like '*resourcegroups/rg-anf*') {
+                if ($withPm) { return [pscustomobject]@{ StatusCode = 400; Content = ('{"error":{"message":"Invalid query definition: Invalid dataset grouping: ' + "'PricingModel'" + '; valid values: ' + (@(1..40 | ForEach-Object { "'Dimension$_'" }) -join ',') + ",'LastValidValue'" + '"}}') } }
+                $c = @{ properties = @{ columns = @(@{name='Cost'},@{name='UsageQuantity'},@{name='ResourceId'},@{name='Currency'}); rows = @() } }
+                return [pscustomobject]@{ StatusCode = 200; Content = ($c | ConvertTo-Json -Depth 10) }
+            }
+            $drows = @()
+            $drows += ,@(60.50, 200, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm1', 'OnDemand', 'USD')
+            $drows += ,@(40.00, 544, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm1', 'Reservation', 'USD')
+            $drows += ,@(50.25, 300, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm2', 'SavingsPlan', 'USD')
+            $c = @{ properties = @{ columns = @(@{name='Cost'},@{name='UsageQuantity'},@{name='ResourceId'},@{name='PricingModel'},@{name='Currency'}); rows = $drows } }
+            return [pscustomobject]@{ StatusCode = 200; Content = ($c | ConvertTo-Json -Depth 10) }
+        }
         if ($isMeterQuery) {
             # v0.21: effective unit prices. s1 answers (compute 20% under retail, E20 disks 20.3% under,
             # one files meter that will not reconcile); s2 is refused like its resource query.
@@ -199,9 +222,15 @@ function Invoke-AzRestMethod {
         } elseif ($Path -like '*resourcegroups/rg-anf*') {
             # v0.19 second pass: a scope throttled through its whole first-pass budget
             # (6 attempts) must be recovered after the cooldown, not skipped.
-            $global:CostAnfCalls++
-            if ($global:CostAnfCalls -le 6) {
-                return [pscustomobject]@{ StatusCode = 429; Content = $throttled; Headers = @{ 'x-ms-ratelimit-microsoft.consumption-tenant-retry-after' = '3' } }
+            # v0.22: once the throttling clears, this offer refuses AmortizedCost and answers ActualCost,
+            # so one run records both views. The ActualCost retry is not counted: the v0.19 check
+            # counts asks for the scope's first choice.
+            if ($costType -ne 'ActualCost') {
+                $global:CostAnfCalls++
+                if ($global:CostAnfCalls -le 6) {
+                    return [pscustomobject]@{ StatusCode = 429; Content = $throttled; Headers = @{ 'x-ms-ratelimit-microsoft.consumption-tenant-retry-after' = '3' } }
+                }
+                return [pscustomobject]@{ StatusCode = 400; Content = '{"error":{"message":"Amortized cost is not supported for this offer type."}}' }
             }
             $rows += ,@(77.00, $anfPool.ToLower(), 'USD')
         } elseif ($Path -like '*resourcegroups/rg-stor*') {
@@ -235,7 +264,7 @@ function Get-AzAccessToken {
 }
 function Invoke-RestMethod {
     param($Method, $Uri, $Headers, $ContentType, $Body, $TimeoutSec)
-    if ("$Uri" -match 'modeler-avd/VERSION') { return 'v0.21' }   # stale-copy self-check: report current
+    if ("$Uri" -match 'modeler-avd/VERSION') { return 'v0.22' }   # stale-copy self-check: report current
     if ("$Uri" -match 'prices\.azure\.com') {
         # v0.21: public retail prices by meter id. D8s v5 retail 0.2533/h (billed 0.2026 -> 20% under);
         # E20 LRS Disk retail 38.40/month (billed 30.60 -> 20.3% under); the files meter has no entry.
@@ -380,8 +409,8 @@ $checks = [ordered]@{
     'console log captured + clean'      = ($log -match 'Assembling deployments' -and $log -notmatch [char]27)
     'no raw-export failure in log'      = ($log -notmatch 'Raw data export failed' -and $log -match 'Raw decision data written')
     'counters exclude storage rows'     = ($log -match 'Usage found for 3 of 6 pool')
-    'rawdata sane + version + evidence' = ($null -ne $rawJson -and @($rawJson.pools).Count -eq 6 -and $rawJson.meta.version -eq 'v0.21' -and @($rawJson.storageCandidates).Count -eq 4 -and @($rawJson.mapEvidence).Count -ge 1)
-    'version is the first output line'  = ($log -match '(?m)^\[i\] Get-NerdioModelerJson v0\.21' -and ($log.IndexOf('Get-NerdioModelerJson v0.21') -lt $log.IndexOf('Signed in as')))
+    'rawdata sane + version + evidence' = ($null -ne $rawJson -and @($rawJson.pools).Count -eq 6 -and $rawJson.meta.version -eq 'v0.22' -and @($rawJson.storageCandidates).Count -eq 4 -and @($rawJson.mapEvidence).Count -ge 1)
+    'version is the first output line'  = ($log -match '(?m)^\[i\] Get-NerdioModelerJson v0\.22' -and ($log.IndexOf('Get-NerdioModelerJson v0.22') -lt $log.IndexOf('Signed in as')))
     'mixed-size pool: mode wins'        = ($a.workload.vmSize -eq 'Standard_D8s_v5' -and $a.image.type -eq 1 -and $a.workload.disk.size -eq 128 -and $a.workload.disk.type -eq 'Premium_LRS')
     'no stale-copy warning (current)'   = ($log -notmatch 'THIS COPY IS STALE')
     'empty pool: out of JSON, reported' = (@($m.deployments | Where-Object { $_.name -like 'PoolEmpty*' }).Count -eq 0 -and @($m.deployments).Count -eq 4 -and $rowEmpty.Flags -match '^EMPTY - excluded' -and $rowEmpty.VmSize -eq '-' -and $rowEmpty.Window -eq '-' -and $rowEmpty.ActualMo -eq '0' -and @($rawJson.emptyPools).Count -eq 1 -and $rawJson.emptyPools[0].name -eq 'PoolEmpty' -and $log -match '1 EMPTY host pool\(s\) excluded' -and $log -match '4 deployments; 1 empty pool\(s\) excluded')
@@ -416,6 +445,12 @@ $checks = [ordered]@{
     'cost: ActualVm/ActualDisk + disk flag' = ($rowB1.ActualMo -eq '380' -and $rowB1.ActualVm -eq '200' -and $rowB1.ActualDisk -eq '180' -and $rowB1.Flags -match 'OS disks are 47% of this pool.s bill' -and $rowB2.ActualMo -eq '300' -and $rowB2.Flags -notmatch 'OS disks are' -and $rowPoolA.ActualVm -eq '180.75' -and $rowPoolA.ActualDisk -eq '15')
     'discount: measured, printed, entered'  = ($log -match 'AZURE AGREEMENT DISCOUNT TO ENTER IN THE MODELER: 20%' -and $log -match 'compute meters: 20% under retail across 1 meter\(s\), 1507\.44 spend' -and $log -match 'OS disk meters: 20\.3% under retail across 1 meter\(s\), 306 spend' -and $log -match '1 meter\(s\) left out of the average' -and $m.globalSettings.enterpriseDiscount -eq 20 -and $rawJson.discount.enteredInModel -eq 20 -and $rawJson.discount.compute.discountPct -eq 20 -and @($rawJson.discount.meters).Count -eq 3 -and $run1.MeterCalls -eq 2 -and $log -match 'Meter-level cost query for subscription s2 was refused')
     'transport: ARM + LA retried once'      = ($run1.TenantCalls -eq 2 -and $log -match 'Azure call hit a transport error \(An error occurred while sending the request\.\) - waiting 3s, then trying again \(1 of 3\)' -and $log -match 'Log Analytics call hit a transport error \(The underlying connection was closed' -and $log -match 'can also reach 1 other tenant')
+    # ---- v0.22
+    'view: both recorded, refusal kept'     = (@($rawJson.costView).Count -eq 2 -and @($rawJson.costView | Where-Object { $_.scope -eq '/subscriptions/s1' -and $_.view -eq 'AmortizedCost' -and $null -eq $_.amortizedRefused }).Count -eq 1 -and @($rawJson.costView | Where-Object { $_.scope -like '*rg-anf' -and $_.view -eq 'ActualCost' -and $_.amortizedRefused -match 'Amortized cost is not supported' }).Count -eq 1)
+    'view: ActualCost fallback is loud'     = ($log -match 'Cost view: ActualCost on 1 of 2 scope\(s\)' -and $log -match 'bills at ZERO on the VM' -and $log -match 'ActualCost: /subscriptions/s2/resourcegroups/rg-anf - Amortized refused: HTTP 400')
+    'detail: hours + pricing model per VM'  = (@($rawJson.costDetail).Count -eq 3 -and @($rawJson.costDetail | Where-Object { $_.resourceId -like '*/virtualmachines/vm1' -and $_.pricingModel -eq 'Reservation' -and $_.quantity -eq 544 -and $_.cost -eq 40 -and $_.view -eq 'AmortizedCost' }).Count -eq 1 -and @($rawJson.costDetail | Where-Object { $_.pricingModel -eq 'SavingsPlan' -and $_.quantity -eq 300 }).Count -eq 1)
+    'detail: printed by pricing model'      = ($log -match 'Billed hours pulled for 2 VM\(s\) in 2 scope\(s\)' -and $log -match 'Compute by pricing model \(USD, every VM in the session-host resource groups\): OnDemand 60\.5 for 200 h; Reservation 40 for 544 h; SavingsPlan 50\.25 for 300 h' -and $log -match 'reservation and savings plan INVENTORY')
+    'detail: refused grouping -> hours only' = (@($rawJson.costDetailStatus).Count -eq 2 -and @($rawJson.costDetailStatus | Where-Object { $_.scope -eq '/subscriptions/s1' -and $_.grouping -eq 'ResourceId+PricingModel' -and $_.ok -and $_.rows -eq 3 }).Count -eq 1 -and @($rawJson.costDetailStatus | Where-Object { $_.scope -like '*rg-anf' -and $_.grouping -eq 'ResourceId' -and $_.ok -and $_.view -eq 'ActualCost' -and $_.pricingModelRefused -match "Invalid dataset grouping: 'PricingModel'" -and $_.pricingModelRefused -match 'LastValidValue' }).Count -eq 1)
     'ledger + review csv columns'           = ((($csv[0].PSObject.Properties.Name) -join ',') -match 'Pool,RG,Type,Exp,Region,VmSize,Hosts,Limit,Density,PerHostPeak,PeakUsers,MAU,Window,Days,Overtime,MergedInto,Flags,ActualMo,ActualVm,ActualDisk,ActualBasis')
 }
 $fail = 0
