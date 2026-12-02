@@ -65,6 +65,16 @@
     ./modeler.ps1 -TimeZone 'America/Chicago' -ModelName 'Contoso - Actuals'
 
 .NOTES
+    v0.22.1 (2026-12-02). THE DESCRIPTION FITS THE MODELER'S FIELD. Field
+    report: a run that collected no usage wrote a description over the
+    Modeler's 60-character limit, which could not be edited in the Modeler UI;
+    the JSON had to be fixed by hand before import. The description is now
+    built to fit: unchanged when there is nothing to add, and a shorter base
+    plus "USAGE NOT COLLECTED" and/or "N slot families merged" when there is.
+    The model name is held to the Modeler's 30 characters the same way, with a
+    warning when -ModelName is longer. The full explanations stay in the
+    console, the Flags column and rawdata.json.
+
     v0.22 (2026-12-02). THE EXPORT SAYS HOW THE COMPUTE WAS PAID FOR. A customer
     with reservations got a report that showed none, and nothing in the export
     could confirm or deny it. Three gaps, all in the cost pull:
@@ -483,7 +493,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = 'v0.22' # RELEASE RULE: bump modeler-avd/VERSION in the same commit
+$ScriptVersion = 'v0.22.1' # RELEASE RULE: bump modeler-avd/VERSION in the same commit
 # Windows PowerShell 5.1 compatibility: force TLS 1.2 (old .NET Framework
 # defaults can be lower and ARM/Log Analytics require 1.2), and no PS7-only
 # syntax anywhere in this file (?? / ?. / -AsPlainText / utf8NoBOM).
@@ -2034,10 +2044,31 @@ $script:TenantSummary = [ordered]@{
 # No carrier deployments, no fsLogix blocks, no prompts. The storage ledger CSV
 # (written with the review CSV below) is the complete storage deliverable.
 
+# v0.22.1: the Modeler's own fields stop at 30 characters for the model name and 60 for
+# the description (maxLength on its inputs, read from the public app, Dec 2026). A longer
+# description imports as a field nobody can edit in the UI, so the file had to be fixed by
+# hand first. The description now always fits: the plain form when there is nothing to add,
+# a shorter base with the notes that matter (usage not collected first) when there is. The
+# long explanations stay where they already were: the console, the Flags column, rawdata.
+$descDate = Get-Date -Format 'yyyy-MM-dd'
+$descNotes = @()
+if ($script:TelemetryNotCollected) { $descNotes += 'USAGE NOT COLLECTED' }
+if ($slotFamilies.Count -gt 0 -and -not $NoSlotMerge) { $descNotes += "$($slotFamilies.Count) slot famil$(if ($slotFamilies.Count -eq 1) { 'y' } else { 'ies' }) merged" }
+if ($descNotes.Count -eq 0) { $modelDescription = "Generated from actuals, lookback $($LookbackDays)d, $descDate" }
+else {
+    $modelDescription = "Actuals, $($LookbackDays)d lookback, $descDate"
+    foreach ($note in $descNotes) { if (("$modelDescription; $note").Length -le 60) { $modelDescription = "$modelDescription; $note" } }
+}
+if ($modelDescription.Length -gt 60) { $modelDescription = $modelDescription.Substring(0, 60) }
+$modelNameOut = "$ModelName"
+if ($modelNameOut.Length -gt 30) {
+    $modelNameOut = $modelNameOut.Substring(0, 30).TrimEnd()
+    Write-Warn2 "Model name '$ModelName' is over the Modeler's 30-character limit - written as '$modelNameOut'."
+}
 $model = [ordered]@{
     schema = 4
-    name = $ModelName
-    description = "Generated from actuals, lookback $($LookbackDays)d, $(Get-Date -Format 'yyyy-MM-dd')$(if ($slotFamilies.Count -gt 0 -and -not $NoSlotMerge) { "; $($slotFamilies.Count) blue/green slot famil$(if ($slotFamilies.Count -eq 1) { 'y' } else { 'ies' }) merged into one deployment each" })$(if ($script:TelemetryNotCollected) { ' - USAGE NOT COLLECTED (Log Analytics token failure): every pool is defaulted to 1 user; re-run before using' })"
+    name = $modelNameOut
+    description = $modelDescription
     deployments = $deployments
     globalSettings = $globalSettings
 }
