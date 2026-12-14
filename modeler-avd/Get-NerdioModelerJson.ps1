@@ -65,6 +65,51 @@
     ./modeler.ps1 -TimeZone 'America/Chicago' -ModelName 'Contoso - Actuals'
 
 .NOTES
+    v0.23 (2026-12-14). WHAT A 2,600-HOST, 543-SUBSCRIPTION RUN NEEDED. The
+    first v0.22 export at scale (68 pools, reservations plus a savings plan,
+    profiles on Azure NetApp Files) left six gaps in the cost model built
+    from it. Each is closed here:
+    (1) AZURE NETAPP FILES IS IN THE COST PULL. The cost query filtered to
+    Virtual Machines and Storage, so every NetApp capacity pool in the ledger
+    came back with ActualMo blank and the model priced $34k a month of profile
+    storage at list. The ServiceName filter now includes Azure NetApp Files
+    (cost and meter queries both); the pool's bill lands in the ledger and the
+    agreement discount sees the NetApp meters.
+    (2) THE LEDGER SAYS WHAT A CAPACITY POOL HOLDS. A pool resizes in 1 TiB
+    steps and never below the quota of its volumes, and the 1 TiB minimum
+    needs every volume on Standard network features. Each NetApp row now
+    carries VolumeQuotaGb (every volume's quota added up), Volumes,
+    SmbVolumes, ProfileVolumes and NetworkFeatures, and Notes lists each
+    volume with its quota and used GB. A pool is classified Profiles when at
+    least half of its SMB volumes are named for profiles; one UPD volume
+    among six application volumes used to make the whole pool "Profiles".
+    (3) BILLED HOURS CARRY THE CHARGE TYPE. In the amortized view, savings
+    plan usage came back at exactly twice the hours (1,440 in a 720-hour
+    month on every covered VM; a VM half on demand read 501 + 437). The
+    detail query now groups by ChargeType as well, every row records it,
+    the console counts hours from Usage rows, and a VM whose Usage hours
+    still exceed the month is reported with the pricing models involved so
+    the next run shows which row doubles. rawdata.json records hoursInMonth
+    so a reader caps instead of guessing.
+    (4) THROTTLING RECOVERY COVERS EVERY COST CALL. The second pass after a
+    cooldown existed for the resource-level cost scopes only; the billed-hours
+    query (145 hosts lost their hours), the meter query (agreement discount
+    not measured) and the retail price lookups (prices.azure.com answers 429
+    too) now retry the same way.
+    (5) THE STORAGE CENSUS SKIPS ACCOUNTS THAT CANNOT HOLD A SHARE. Blob-only
+    accounts (BlobStorage, BlockBlobStorage, no file endpoint) are counted
+    and skipped before any per-account call; a 2,701-account tenant spent an
+    hour listing shares on accounts that have no file service.
+    (6) TWO COUNTS THE ACCOUNT TEAM ASKED FOR, COUNTS ONLY. Per pool: how
+    many session hosts have an assigned user (personal pools) and how many
+    report Unavailable, from the same Resource Graph table the hosts come
+    from (the assigned user's name is never read into the output). And a
+    Telemetry column that says why a pool has no usage: no diagnostic
+    setting, a setting without a Log Analytics workspace, a setting without
+    the Connection category, logs that hold no connections, or a workspace
+    the run could not query. rawdata.json gets hostStatus and
+    telemetry.poolDiagnostics.
+
     v0.22.1 (2026-12-02). THE DESCRIPTION FITS THE MODELER'S FIELD. Field
     report: a run that collected no usage wrote a description over the
     Modeler's 60-character limit, which could not be edited in the Modeler UI;
@@ -493,7 +538,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = 'v0.22.1' # RELEASE RULE: bump modeler-avd/VERSION in the same commit
+$ScriptVersion = 'v0.23' # RELEASE RULE: bump modeler-avd/VERSION in the same commit
 # Windows PowerShell 5.1 compatibility: force TLS 1.2 (old .NET Framework
 # defaults can be lower and ARM/Log Analytics require 1.2), and no PS7-only
 # syntax anywhere in this file (?? / ?. / -AsPlainText / utf8NoBOM).
@@ -720,7 +765,7 @@ function Get-ActualCostRows {
     $firstOfThisMonth = [DateTime]::new($utcNow.Year, $utcNow.Month, 1, 0, 0, 0, [DateTimeKind]::Utc)
     $lastMonthStart = $firstOfThisMonth.AddMonths(-1)
     $lastMonthEnd = $firstOfThisMonth.AddDays(-1)
-    $svcFilter = @{ dimensions = @{ name = 'ServiceName'; operator = 'In'; values = @('Virtual Machines', 'Storage') } }
+    $svcFilter = @{ dimensions = @{ name = 'ServiceName'; operator = 'In'; values = @('Virtual Machines', 'Storage', 'Azure NetApp Files') } }
     $filter = if ($ResourceGroupFilter.Count -gt 0) {
         @{ and = @($svcFilter, @{ dimensions = @{ name = 'ResourceGroupName'; operator = 'In'; values = @($ResourceGroupFilter) } }) }
     } else { $svcFilter }
@@ -794,7 +839,7 @@ function Invoke-CostScope {
 # are not a question), in the same view the scope's cost came back in.
 # -WithPricingModel:$false is the fallback for offers that refuse that grouping.
 function Get-CostDetailRows {
-    param([string]$Scope, [string]$CostType = 'AmortizedCost', [string[]]$ResourceGroupFilter = @(), [bool]$WithPricingModel = $true)
+    param([string]$Scope, [string]$CostType = 'AmortizedCost', [string[]]$ResourceGroupFilter = @(), [bool]$WithPricingModel = $true, [bool]$WithChargeType = $true)
     $utcNow = [DateTime]::UtcNow
     $firstOfThisMonth = [DateTime]::new($utcNow.Year, $utcNow.Month, 1, 0, 0, 0, [DateTimeKind]::Utc)
     $lastMonthStart = $firstOfThisMonth.AddMonths(-1); $lastMonthEnd = $firstOfThisMonth.AddDays(-1)
@@ -802,6 +847,8 @@ function Get-CostDetailRows {
     $filter = if ($ResourceGroupFilter.Count -gt 0) { @{ and = @($svcFilter, @{ dimensions = @{ name = 'ResourceGroupName'; operator = 'In'; values = @($ResourceGroupFilter) } }) } } else { $svcFilter }
     $grouping = @(@{ type = 'Dimension'; name = 'ResourceId' })
     if ($WithPricingModel) { $grouping += @{ type = 'Dimension'; name = 'PricingModel' } }
+    # v0.23: ChargeType separates usage from the other rows a commitment adds in the amortized view
+    if ($WithChargeType) { $grouping += @{ type = 'Dimension'; name = 'ChargeType' } }
     $body = @{
         type = $CostType; timeframe = 'Custom'
         timePeriod = @{ from = $lastMonthStart.ToString('yyyy-MM-ddT00:00:00+00:00'); to = $lastMonthEnd.ToString('yyyy-MM-ddT23:59:59+00:00') }
@@ -827,10 +874,10 @@ function Get-CostDetailRows {
         }
         $parsed = $resp.Content | ConvertFrom-Json
         $cols = @($parsed.properties.columns.name)
-        $ci = [array]::IndexOf($cols, 'Cost'); $qi = [array]::IndexOf($cols, 'UsageQuantity'); $ri = [array]::IndexOf($cols, 'ResourceId'); $pi = [array]::IndexOf($cols, 'PricingModel')
-        if ($ci -lt 0 -or $qi -lt 0 -or $ri -lt 0 -or ($WithPricingModel -and $pi -lt 0)) { return @{ ok = $false; status = "unexpected columns: $($cols -join ',')"; rows = @() } }
+        $ci = [array]::IndexOf($cols, 'Cost'); $qi = [array]::IndexOf($cols, 'UsageQuantity'); $ri = [array]::IndexOf($cols, 'ResourceId'); $pi = [array]::IndexOf($cols, 'PricingModel'); $ki = [array]::IndexOf($cols, 'ChargeType')
+        if ($ci -lt 0 -or $qi -lt 0 -or $ri -lt 0 -or ($WithPricingModel -and $pi -lt 0) -or ($WithChargeType -and $ki -lt 0)) { return @{ ok = $false; status = "unexpected columns: $($cols -join ',')"; rows = @() } }
         foreach ($r in $parsed.properties.rows) {
-            $rows += [pscustomobject]@{ ResourceId = ("$($r[$ri])").ToLower(); PricingModel = $(if ($pi -ge 0) { "$($r[$pi])" } else { '' }); Cost = [double]$r[$ci]; Quantity = [double]$r[$qi] }
+            $rows += [pscustomobject]@{ ResourceId = ("$($r[$ri])").ToLower(); PricingModel = $(if ($pi -ge 0) { "$($r[$pi])" } else { '' }); ChargeType = $(if ($ki -ge 0) { "$($r[$ki])" } else { '' }); Cost = [double]$r[$ci]; Quantity = [double]$r[$qi] }
         }
         $nextUri = $parsed.properties.nextLink; $first = $false
     }
@@ -846,7 +893,7 @@ function Get-MeterRateRows {
     $utcNow = [DateTime]::UtcNow
     $firstOfThisMonth = [DateTime]::new($utcNow.Year, $utcNow.Month, 1, 0, 0, 0, [DateTimeKind]::Utc)
     $lastMonthStart = $firstOfThisMonth.AddMonths(-1); $lastMonthEnd = $firstOfThisMonth.AddDays(-1)
-    $svcFilter = @{ dimensions = @{ name = 'ServiceName'; operator = 'In'; values = @('Virtual Machines', 'Storage') } }
+    $svcFilter = @{ dimensions = @{ name = 'ServiceName'; operator = 'In'; values = @('Virtual Machines', 'Storage', 'Azure NetApp Files') } }
     $filter = if ($ResourceGroupFilter.Count -gt 0) { @{ and = @($svcFilter, @{ dimensions = @{ name = 'ResourceGroupName'; operator = 'In'; values = @($ResourceGroupFilter) } }) } } else { $svcFilter }
     $body = @{
         type = 'ActualCost'; timeframe = 'Custom'
@@ -882,12 +929,30 @@ function Get-MeterRateRows {
     }
     return @{ ok = $true; rows = $rows }
 }
+$script:LastRetailCallUtc = $null
 function Get-RetailUnitPrice {
     # Public retail price for one meter (no sign-in). Returns @{ price; unit; service; product; sku; region } or $null.
+    # v0.23: prices.azure.com throttles a burst of lookups (HTTP 429, "Too many requests at this point") and
+    # times out under load; each lookup is paced and tried three times with growing pauses before it is
+    # given up, so one refused meter does not cost the agreement discount.
     param([string]$MeterId, [string]$Currency = 'USD')
     try {
         $uri = "https://prices.azure.com/api/retail/prices?currencyCode='$Currency'&`$filter=meterId eq '$MeterId' and type eq 'Consumption'"
-        $r = Invoke-RestMethod -Uri $uri -Method Get -TimeoutSec 20
+        $r = $null
+        for ($rt = 1; $rt -le 3; $rt++) {
+            if ($script:LastRetailCallUtc -and $env:MODELER_FAST_RETRY -ne '1') {
+                $gapMs = ([DateTime]::UtcNow - $script:LastRetailCallUtc).TotalMilliseconds
+                if ($gapMs -lt 400) { Start-Sleep -Milliseconds ([int](400 - $gapMs)) }
+            }
+            $script:LastRetailCallUtc = [DateTime]::UtcNow
+            try { $r = Invoke-RestMethod -Uri $uri -Method Get -TimeoutSec 20; break }
+            catch {
+                $msg = "$($_.Exception.Message)"
+                if ($rt -ge 3 -or -not ($msg -match '(?i)429|too many requests|timed out|timeout|temporarily|503|502')) { throw }
+                $wait = @(3, 8, 15)[$rt - 1]
+                if ($env:MODELER_FAST_RETRY -ne '1') { Start-Sleep -Seconds $wait }
+            }
+        }
         $items = @($r.Items | Where-Object { "$($_.type)" -eq 'Consumption' })
         if ($items.Count -eq 0) { return $null }
         $now = [DateTime]::UtcNow
@@ -1139,19 +1204,28 @@ foreach ($g in ($poolsBySub | Sort-Object Count -Descending)) {
 
 # ------------------------------------------------------------- 2. session host -> VM
 Write-Info "[2/8] Mapping session hosts to VMs..."
+# v0.23: two counts per pool ride along, counts only: hosts with an assigned user (the name is never
+# read into the output, only whether one is set) and hosts by status (Available, Unavailable, Shutdown...).
 $sessionHosts = Invoke-ArgQuery -Query @"
 desktopvirtualizationresources
 | where type =~ 'microsoft.desktopvirtualization/hostpools/sessionhosts'
-| project id, vmId = tolower(tostring(properties.resourceId))
+| project id, vmId = tolower(tostring(properties.resourceId)), assigned = isnotempty(properties.assignedUser), status = tostring(properties.status)
 | where isnotempty(vmId)
 "@
 $poolVmIds = @{}   # poolIdLower -> [vmId,...]
+$poolHostStats = @{}   # poolIdLower -> @{ hosts; assigned; statuses = @{ status -> count } }
 foreach ($sh in $sessionHosts) {
     $idx = $sh.id.ToLower().IndexOf('/sessionhosts')
     if ($idx -lt 1) { continue }
     $poolKey = $sh.id.Substring(0, $idx).ToLower()
     if (-not $poolVmIds.ContainsKey($poolKey)) { $poolVmIds[$poolKey] = [System.Collections.Generic.List[string]]::new() }
     $poolVmIds[$poolKey].Add($sh.vmId)
+    if (-not $poolHostStats.ContainsKey($poolKey)) { $poolHostStats[$poolKey] = @{ hosts = 0; assigned = 0; statuses = @{} } }
+    $hs = $poolHostStats[$poolKey]
+    $hs.hosts++
+    if ($sh.PSObject.Properties['assigned'] -and [bool]$sh.assigned) { $hs.assigned++ }
+    $stName = $(if ($sh.PSObject.Properties['status'] -and "$($sh.status)") { "$($sh.status)" } else { 'Unknown' })
+    $hs.statuses[$stName] = 1 + [int](Coalesce $hs.statuses[$stName] 0)
 }
 $allVmIds = @($poolVmIds.Values | ForEach-Object { $_ } | Select-Object -Unique)
 $vmSpecs = @{}
@@ -1189,21 +1263,38 @@ Write-Ok "VM specs resolved for $($vmSpecs.Count) session host VM(s)."
 Write-Info "[3/8] Discovering Log Analytics workspaces from host pool diagnostic settings..."
 $workspaceIds = @{}   # workspaceResourceId -> $true
 $poolWorkspaces = @{}  # poolIdLower -> [workspaceResourceId,...] (v0.20: so a pool can say WHICH workspace failed it)
+# v0.23: per pool, WHY there may be no usage: how many diagnostic settings, how many send to a workspace,
+# and whether any of those carries the Connection category (or the allLogs group). The 2,600-host run had
+# 24 pools with no setting and the report could only say "no diagnostics".
+$poolDiag = @{}   # poolIdLower -> @{ settings; workspaceSettings; connectionEnabled; read }
 foreach ($p in $pools) {
+    $pk = $p.id.ToLower()
+    $pd = @{ settings = 0; workspaceSettings = 0; connectionEnabled = $false; read = $false }
     try {
         $resp = Invoke-AzRestRetry -Method GET -Path "$($p.id)/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview"
         if ($resp.StatusCode -eq 200) {
+            $pd.read = $true
             foreach ($ds in (($resp.Content | ConvertFrom-Json).value)) {
+                $pd.settings++
                 if ($ds.properties.workspaceId) {
+                    $pd.workspaceSettings++
                     $wsLower = $ds.properties.workspaceId.ToLower()
                     $workspaceIds[$wsLower] = $true
-                    $pk = $p.id.ToLower()
                     if (-not $poolWorkspaces.ContainsKey($pk)) { $poolWorkspaces[$pk] = @() }
                     if ($poolWorkspaces[$pk] -notcontains $wsLower) { $poolWorkspaces[$pk] += $wsLower }
+                    $logsAny = $false; $logsListed = $false
+                    foreach ($lg in @($ds.properties.logs)) {
+                        if ($null -eq $lg) { continue }
+                        $logsListed = $true
+                        $on = $(if ($null -ne $lg.enabled) { [bool]$lg.enabled } else { $true })
+                        if ($on -and (("$($lg.category)" -eq 'Connection') -or ("$($lg.categoryGroup)" -eq 'allLogs'))) { $logsAny = $true }
+                    }
+                    if ($logsAny -or -not $logsListed) { $pd.connectionEnabled = $true }   # no logs list at all: the API did not say, assume on
                 }
             }
         }
     } catch { }
+    $poolDiag[$pk] = $pd
 }
 if ($workspaceIds.Count -eq 0) {
     Write-Warn2 "No host pool sends diagnostics to any Log Analytics workspace. Usage fields will be defaulted for every pool (WORKSPACE CHECK: FAIL)."
@@ -1451,13 +1542,19 @@ try {
     $storAccts = Invoke-ArgQuery -Query @'
 resources
 | where type =~ 'microsoft.storage/storageaccounts'
-| project id, name, resourceGroup, location, accountKind = tostring(kind), skuName = tostring(sku.name)
+| project id, name, resourceGroup, location, accountKind = tostring(kind), skuName = tostring(sku.name), fileEndpoint = tostring(properties.primaryEndpoints.file)
 '@
 } catch {
     Write-Warn2 "Storage account inventory failed ($($_.Exception.Message)) - Azure Files profile storage not modeled."
 }
+$storNoFileService = 0
 foreach ($sa in $storAccts) {
     if ($script:AuthBroken) { $storAuthSkipped.Add($sa.name); continue }
+    # v0.23: an account with no file service cannot hold a share; skip it before any per-account call.
+    # Blob-only kinds never have one, and Resource Graph says whether the file endpoint exists.
+    $blobOnly = "$($sa.accountKind)" -match '^(?i)(BlobStorage|BlockBlobStorage)$'
+    $noFileEp = $sa.PSObject.Properties['fileEndpoint'] -and "$($sa.fileEndpoint)".Trim() -eq ''
+    if ($blobOnly -or $noFileEp) { $storNoFileService++; continue }
     try {
         # Classification by SKU, not account kind: provisioned-v2 StandardV2/PremiumV2
         # share the FileStorage kind, and each SKU implies its billing basis.
@@ -1501,6 +1598,7 @@ foreach ($sa in $storAccts) {
                 Account = $sa.name; Share = $shName; RG = $sa.resourceGroup; Region = $sa.location
                 ProvisionedGb = $provGb; UsedGb = $usedGb; UsedSource = $usedSource
                 ProvisionedIops = $sh.properties.provisionedIops; ThroughputMibps = $sh.properties.provisionedBandwidthMibps
+                VolumeQuotaGb = $null; Volumes = $null; SmbVolumes = $null; ProfileVolumes = $null; NetworkFeatures = ''
                 NameMatch = [bool]($shName -match $profileNameRx)
                 StorageTypeEnum = if ($isPremium -and $isZrs) { 2 } else { 1 }
                 TierNote = $tierNote
@@ -1534,7 +1632,8 @@ resources
 | project id, name, resourceGroup, location,
           provisionedBytes = tolong(properties.usageThreshold),
           protocols = properties.protocolTypes,
-          serviceLevel = tostring(properties.serviceLevel)
+          serviceLevel = tostring(properties.serviceLevel),
+          networkFeatures = tostring(properties.networkFeatures)
 '@
     $anfPools = @()
     try {
@@ -1557,15 +1656,15 @@ resources
                   else { [int][Math]::Round((($volsAll | Measure-Object provisionedBytes -Sum).Sum) / 1GB) }
         $lvl = if ($cp) { "$($cp.serviceLevel)" } else { "$($volsSmb[0].serviceLevel)" }
         $anfEnum = switch -Regex ($lvl) { '^(?i)standard$' { 3; break } '^(?i)premium$' { 4; break } '^(?i)ultra$' { 5; break } default { 4 } }
-        # used GB best effort from the VolumeLogicalSize metric per SMB volume
-        $usedSum = $null
+        # used GB best effort from the VolumeLogicalSize metric per SMB volume (v0.23: kept per volume for the Notes)
+        $usedSum = $null; $volUsed = @{}
         foreach ($v in $volsSmb) {
             try {
                 $mr = Invoke-AzRestRetry -Method GET -Path "$($v.id)/providers/Microsoft.Insights/metrics?api-version=2019-07-01&metricnames=VolumeLogicalSize&aggregation=Average&interval=PT1H&timespan=PT2H"
                 if ($mr.StatusCode -eq 200) {
                     $mm = @((($mr.Content | ConvertFrom-Json).value)) | Select-Object -First 1
                     $pts = @($mm.timeseries | ForEach-Object { $_.data } | Where-Object { $null -ne $_.average -and $_.average -gt 0 })
-                    if ($pts.Count -gt 0) { $usedSum = [Math]::Round((Coalesce $usedSum 0) + @($pts)[-1].average / 1GB, 1) }
+                    if ($pts.Count -gt 0) { $vu = [Math]::Round(@($pts)[-1].average / 1GB, 1); $volUsed["$($v.id)".ToLowerInvariant()] = $vu; $usedSum = [Math]::Round((Coalesce $usedSum 0) + $vu, 1) }
                 }
             } catch { }
         }
@@ -1574,17 +1673,31 @@ resources
         $anfAcct = ($parentId -split '/')[-3]
         $memberNames = @($volsSmb | ForEach-Object { ("$($_.name)" -split '/')[-1] })
         $sharedNote = if ($volsAll.Count -gt $volsSmb.Count) { "capacity pool shared with $($volsAll.Count - $volsSmb.Count) non-SMB volume(s) - pool billed as a whole" } else { '' }
+        # v0.23: what the pool holds decides what it can shrink to and what it is. A pool never resizes below the
+        # quota of its volumes (all of them, SMB or not), the 1 TiB minimum needs every volume on Standard network
+        # features, and a pool is the profile store when at least half of its SMB volumes are named for profiles.
+        $quotaAllGb = [int][Math]::Round((($volsAll | Measure-Object provisionedBytes -Sum).Sum) / 1GB)
+        $profileVols = @($memberNames | Where-Object { $_ -match $profileNameRx }).Count
+        $netFeat = @($volsAll | ForEach-Object { "$(if ($_.PSObject.Properties['networkFeatures']) { $_.networkFeatures } else { '' })".Trim() } | Where-Object { $_ } | Select-Object -Unique | Sort-Object)
+        $netFeatText = $(if ($netFeat.Count -eq 0) { '' } else { $netFeat -join ', ' })
+        $volNotes = @($volsAll | ForEach-Object {
+            $vn = ("$($_.name)" -split '/')[-1]; $vq = [int][Math]::Round([double](Coalesce $_.provisionedBytes 0) / 1GB)
+            $vuK = "$($_.id)".ToLowerInvariant()
+            $isSmb = ((@($_.protocols) | ForEach-Object { "$_" }) -join ',') -match '(?i)cifs|smb'
+            "$vn ($vq GB quota$(if ($volUsed.ContainsKey($vuK)) { ", $($volUsed[$vuK]) GB used" })$(if (-not $isSmb) { ', not SMB' }))"
+        })
         $storageCandidates.Add([pscustomobject]@{
             ResourceId = $parentId; BillingUnit = "$anfAcct/$poolName (capacity pool)"
             Kind = "Azure NetApp Files $lvl (capacity pool)"; Sku = "ANF $lvl"; BillingModel = 'Provisioned'
             Account = $anfAcct; Share = $poolName; RG = $volsSmb[0].resourceGroup; Region = $volsSmb[0].location
             ProvisionedGb = $poolGb; UsedGb = $usedSum; UsedSource = $(if ($null -ne $usedSum) { 'metrics' } else { '' })
             ProvisionedIops = $null; ThroughputMibps = $null
-            NameMatch = [bool](@($memberNames | Where-Object { $_ -match $profileNameRx }).Count -gt 0)
+            VolumeQuotaGb = $quotaAllGb; Volumes = $volsAll.Count; SmbVolumes = $volsSmb.Count; ProfileVolumes = $profileVols; NetworkFeatures = $netFeatText
+            NameMatch = [bool]($profileVols -ge [Math]::Ceiling($volsSmb.Count / 2.0))
             StorageTypeEnum = $anfEnum
             TierNote = "$(if ($lvl -notmatch '^(?i)(standard|premium|ultra)$') { "ANF service level '$lvl' unrecognized - modeled as ANF Premium; verify" })"
             Classification = ''; Evidence = 'none'; Confidence = ''
-            ServesPools = @(); Notes = "$("volumes: $($memberNames -join ', ')")$(if ($sharedNote) { "; $sharedNote" })"
+            ServesPools = @(); Notes = "$("volumes: $($volNotes -join ', ')")$(if ($sharedNote) { "; $sharedNote" })$(if ($profileVols -gt 0 -and $profileVols -lt $volsSmb.Count) { "; $profileVols of $($volsSmb.Count) SMB volumes named for profiles" })"
         })
     }
 } catch {
@@ -1710,7 +1823,7 @@ if ($storageCandidates.Count -gt 0) {
     Write-Info "Storage policy: all $($storageCandidates.Count) store(s) recorded in the storage ledger; the Modeler JSON carries host pools only (fsLogix off everywhere)."
 }
 $censusUnsized = $censusShares - $censusSized
-Write-Info "Storage census: $(@($storAccts).Count) account(s) found, $($storAuthSkipped.Count) blocked by the token failure, $($storSkipped.Count) skipped (slow/unreadable), $censusShares candidate store(s), $censusSized sized, $censusUnsized without a size."
+Write-Info "Storage census: $(@($storAccts).Count) account(s) found, $storNoFileService with no file service (not checked), $($storAuthSkipped.Count) blocked by the token failure, $($storSkipped.Count) skipped (slow/unreadable), $censusShares candidate store(s), $censusSized sized, $censusUnsized without a size."
 $gap = 0.0
 foreach ($cand in ($storageCandidates | Where-Object { $_.Classification -in @('Profiles', 'Unknown') })) {
     if ($cand.BillingModel -eq 'Provisioned' -and $null -ne $cand.ProvisionedGb -and $null -ne $cand.UsedGb) { $gap += [Math]::Max(0, $cand.ProvisionedGb - $cand.UsedGb) }
@@ -1834,6 +1947,7 @@ foreach ($p in $pools) {
             VmSize = '-'; Hosts = $hostCount; Limit = $limit; Density = '-'; PerHostPeak = 0
             PeakUsers = 0; MAU = ''; Window = '-'; Days = '-'
             Overtime = '-'; MergedInto = ''; Flags = 'EMPTY - excluded from the Modeler JSON (no session hosts, no activity in the lookback)'
+            Assigned = ''; Unavailable = ''; Telemetry = 'empty'
         })
         continue
     }
@@ -1864,15 +1978,21 @@ foreach ($p in $pools) {
     $usersPerHostCap = if ($experience -eq 2 -or $experience -eq 3) { 1 } elseif ($limitSane) { $limit } elseif ($obsPerHost -ge 1) { $obsPerHost } else { 0 }
     $sessPeak = if ($sessionPeaks.ContainsKey($key)) { [int]$sessionPeaks[$key] } else { 0 }
     $flags = @()
+    $telemetryWhy = 'logs'
     if ($peak -eq 0) {
         # v0.20: say WHY there is no usage. "no telemetry" means the query ran and
         # found nothing; a token failure or a network block means it never ran.
         $myWs = @($(if ($poolWorkspaces.ContainsKey($key)) { $poolWorkspaces[$key] } else { @() }))
         $tokenWs = @($myWs | Where-Object { $script:TokenFailedWs.ContainsKey($_) })
         $blockedWs = @($myWs | Where-Object { $script:NetBlockedWs.ContainsKey($_) })
-        if ($tokenWs.Count -gt 0 -and $tokenWs.Count -eq $myWs.Count) { $flags += 'usage NOT collected this run (no Log Analytics token - re-run); users set to 1' }
-        elseif ($blockedWs.Count -gt 0 -and $blockedWs.Count -eq $myWs.Count) { $flags += 'usage NOT collected this run (workspace blocked this runner at the network layer - re-run from inside the network); users set to 1' }
-        else { $flags += 'no telemetry (users set to 1)' }
+        $pdx = $(if ($poolDiag.ContainsKey($key)) { $poolDiag[$key] } else { @{ settings = 0; workspaceSettings = 0; connectionEnabled = $false; read = $false } })
+        if ($tokenWs.Count -gt 0 -and $tokenWs.Count -eq $myWs.Count) { $flags += 'usage NOT collected this run (no Log Analytics token - re-run); users set to 1'; $telemetryWhy = 'not-collected' }
+        elseif ($blockedWs.Count -gt 0 -and $blockedWs.Count -eq $myWs.Count) { $flags += 'usage NOT collected this run (workspace blocked this runner at the network layer - re-run from inside the network); users set to 1'; $telemetryWhy = 'blocked' }
+        elseif (-not $pdx.read) { $flags += 'no telemetry (users set to 1); the diagnostic settings could not be read'; $telemetryWhy = 'settings-unreadable' }
+        elseif ($pdx.settings -eq 0) { $flags += 'no telemetry (users set to 1): no diagnostic setting on the host pool'; $telemetryWhy = 'no-setting' }
+        elseif ($pdx.workspaceSettings -eq 0) { $flags += 'no telemetry (users set to 1): the diagnostic setting sends to no Log Analytics workspace'; $telemetryWhy = 'no-workspace' }
+        elseif (-not $pdx.connectionEnabled) { $flags += 'no telemetry (users set to 1): the diagnostic setting does not include the Connection log category'; $telemetryWhy = 'no-connection-category' }
+        else { $flags += 'no telemetry (users set to 1): Connection logs flow to the workspace, no connection in the lookback'; $telemetryWhy = 'no-rows' }
     }
     if ($peak -gt 0 -and $sessPeak -ge [int][Math]::Ceiling(1.15 * $peak)) { $flags += "sessions incl. disconnected peaked at $sessPeak vs $peak connected - NME console counts read higher; compute is sized on connected users" }
     if ($experience -ne 2 -and $experience -ne 3 -and $obsPerHost -lt 1) {
@@ -1891,11 +2011,15 @@ foreach ($p in $pools) {
     $depName = if ($peak -eq 0) { "$displayName (no usage data)" } else { $displayName }
     $dep = New-ModelerDeployment -Name $depName -Peak $peak -Win $win -Experience $experience -Region $p.location -VmSize $vmSize -DiskGb $diskGb -DiskSku $diskSku -Ephemeral ([bool]($spec -and $spec.ephemeral)) -Density $density -CustomImage ([bool]($spec -and $spec.imageId))
     $deployments.Add($dep)
+    $hsx = $(if ($poolHostStats.ContainsKey($key)) { $poolHostStats[$key] } else { @{ hosts = 0; assigned = 0; statuses = @{} } })
     $row = [pscustomobject]@{
         Pool = $displayName; RG = $p.resourceGroup; Type = $p.hostPoolType; Exp = $experience; Region = $p.location
         VmSize = $vmSize; Hosts = $hostCount; Limit = $limit; Density = $density; PerHostPeak = $obsPerHost
         PeakUsers = $peak; MAU = $(if ($mau -gt 0) { $mau } else { '' }); Window = "$startHr`:00+$([Math]::Round($duration/60.0,2))h"; Days = ($workDays -join ',')
         Overtime = "$otPct% x $($otHours)h"; MergedInto = ''; Flags = ($flags -join '; ')
+        Assigned = $(if ("$($p.hostPoolType)" -eq 'Personal') { [int]$hsx.assigned } else { '' })
+        Unavailable = [int](Coalesce $hsx.statuses['Unavailable'] 0)
+        Telemetry = $telemetryWhy
     }
     $review.Add($row)
     $poolFacts[$key] = @{
@@ -2308,7 +2432,7 @@ if (-not $SkipCosts -and -not $script:AuthBroken) {
         }
         $attributed = $attributedById + $attributedByNaming
         $pulledTotal = [Math]::Round(($costLower.Values | Measure-Object -Sum).Sum, 2)
-        Write-Ok "Actual spend (last full month, $costCurrency) pulled for $rgCovered resource group(s) in $costOk query scope(s): $pulledTotal total. Attributed to session hosts + disks: $([Math]::Round($attributed, 2))$(if ($attributedByNaming -gt 0) { " ($([Math]::Round($attributedById, 2)) by resource id; $([Math]::Round($attributedByNaming, 2)) by host naming to VMs that were rebuilt since the billing month$(if ($attributedSplit -gt 0) { ", of which $([Math]::Round($attributedSplit, 2)) is split by host count across pools sharing a name pattern" }))" }). Storage accounts in those groups: $([Math]::Round($storageSpend, 2)).$(if ($unattributedTotal -gt 0.005) { " VM/disk spend matching no pool's host naming: $([Math]::Round($unattributedTotal, 2)) (listed below)." })"
+        Write-Ok "Actual spend (last full month, $costCurrency) pulled for $rgCovered resource group(s) in $costOk query scope(s): $pulledTotal total. Attributed to session hosts + disks: $([Math]::Round($attributed, 2))$(if ($attributedByNaming -gt 0) { " ($([Math]::Round($attributedById, 2)) by resource id; $([Math]::Round($attributedByNaming, 2)) by host naming to VMs that were rebuilt since the billing month$(if ($attributedSplit -gt 0) { ", of which $([Math]::Round($attributedSplit, 2)) is split by host count across pools sharing a name pattern" }))" }). Storage accounts and NetApp capacity pools in those groups: $([Math]::Round($storageSpend, 2)).$(if ($unattributedTotal -gt 0.005) { " VM/disk spend matching no pool's host naming: $([Math]::Round($unattributedTotal, 2)) (listed below)." })"
         if ($attributedByNaming -gt 0) { Write-Warn2 "Hosts were rebuilt since the billing month in $(@($costAttribution | Where-Object { $_.rebuiltVmsBilled -gt 0 }).Count) pool(s): last month's VMs no longer exist, so their spend was attributed by host naming. See ActualBasis and Flags in the review CSV." }
         $unattributedList = [System.Collections.Generic.List[object]]::new()
         foreach ($rgKey in ($unattributed.Keys | Sort-Object)) {
@@ -2332,20 +2456,46 @@ if (-not $SkipCosts -and -not $script:AuthBroken) {
             foreach ($cv in @($costView | Where-Object { $_.view -eq 'ActualCost' } | Select-Object -First 6)) { Write-Info "    ActualCost: $($cv.scope) - Amortized refused: $($cv.amortizedRefused)" }
         }
     }
+    # v0.23: the hours of last month, for anyone reading the detail rows (a reader caps billed hours at this; see the over-month note below)
+    $script:HoursInMonth = [int](24 * [DateTime]::DaysInMonth([DateTime]::UtcNow.AddMonths(-1).Year, [DateTime]::UtcNow.AddMonths(-1).Month))
     if ($costByResource.Count -gt 0 -and -not $script:AuthBroken -and -not $costStopped) {
-        foreach ($cv in $costView) {
-            $dFilter = @(if ($cv.kind -eq 'sub') { $cv.resourceGroups } else { @() })
-            $how = 'ResourceId+PricingModel'; $pmRefused = $null
-            try { $dr = Get-CostDetailRows -Scope $cv.scope -CostType $cv.view -ResourceGroupFilter $dFilter -WithPricingModel $true } catch { $dr = @{ ok = $false; status = "error: $($_.Exception.Message)" } }
-            if (-not $dr.ok -and "$($dr.status)" -notmatch '^HTTP 429' -and -not (Test-CredError "$($dr.status)")) {
-                $pmRefused = "$($dr.status)"; $how = 'ResourceId'
-                try { $dr = Get-CostDetailRows -Scope $cv.scope -CostType $cv.view -ResourceGroupFilter $dFilter -WithPricingModel $false } catch { $dr = @{ ok = $false; status = "error: $($_.Exception.Message)" } }
+        # v0.23: one grouping ladder per scope (ResourceId+PricingModel+ChargeType, then without ChargeType,
+        # then ResourceId alone), a refusal steps down the ladder, and a scope still throttled after its
+        # retry budget waits for a second pass after the same cooldown the resource-level pull uses. The
+        # first 2,600-host run lost the hours of 145 hosts to a 429 that was never retried.
+        $dQueue = New-Object System.Collections.ArrayList
+        foreach ($cv in $costView) { [void]$dQueue.Add(@{ cv = $cv; step = 0 }) }
+        $dLadder = @(@{ pm = $true; ct = $true; how = 'ResourceId+PricingModel+ChargeType' }, @{ pm = $true; ct = $false; how = 'ResourceId+PricingModel' }, @{ pm = $false; ct = $false; how = 'ResourceId' })
+        $dDeferred = New-Object System.Collections.ArrayList
+        for ($dPass = 1; $dPass -le 2; $dPass++) {
+            if ($dPass -eq 2) {
+                if ($dDeferred.Count -eq 0) { break }
+                Write-Warn2 "Cost Management kept throttling the billed-hours query on $($dDeferred.Count) scope(s). Cooling down 90s, then trying them once more..."
+                if ($env:MODELER_FAST_RETRY -ne '1') { Start-Sleep -Seconds 90 }
+                $dQueue = $dDeferred; $dDeferred = New-Object System.Collections.ArrayList
             }
-            if ($dr.ok) {
-                foreach ($row in $dr.rows) { $costDetail += [pscustomobject][ordered]@{ resourceId = $row.ResourceId; pricingModel = $(if ($row.PricingModel) { $row.PricingModel } else { $null }); cost = $row.Cost; quantity = $row.Quantity; view = $cv.view } }
-                $costDetailStatus += [pscustomobject][ordered]@{ scope = $cv.scope; view = $cv.view; grouping = $how; ok = $true; rows = @($dr.rows).Count; pricingModelRefused = $pmRefused }
-            } else {
-                $costDetailStatus += [pscustomobject][ordered]@{ scope = $cv.scope; view = $cv.view; grouping = $how; ok = $false; rows = 0; status = "$($dr.status)"; pricingModelRefused = $pmRefused }
+            while ($dQueue.Count -gt 0) {
+                $dItem = $dQueue[0]; $dQueue.RemoveAt(0)
+                $cv = $dItem.cv; $dFilter = @(if ($cv.kind -eq 'sub') { $cv.resourceGroups } else { @() })
+                $refusals = @()
+                $dr = $null; $how = ''
+                for ($dStep = [int]$dItem.step; $dStep -lt $dLadder.Count; $dStep++) {
+                    $rung = $dLadder[$dStep]; $how = $rung.how
+                    try { $dr = Get-CostDetailRows -Scope $cv.scope -CostType $cv.view -ResourceGroupFilter $dFilter -WithPricingModel $rung.pm -WithChargeType $rung.ct } catch { $dr = @{ ok = $false; status = "error: $($_.Exception.Message)" } }
+                    if ($dr.ok) { break }
+                    if ("$($dr.status)" -match '^HTTP 429' -or (Test-CredError "$($dr.status)")) { break }
+                    $refusals += "$($how): $($dr.status)"
+                }
+                $pmRefused = $(if ($refusals.Count -gt 0) { $refusals -join ' | ' } else { $null })
+                if ($dr.ok) {
+                    foreach ($row in $dr.rows) { $costDetail += [pscustomobject][ordered]@{ resourceId = $row.ResourceId; pricingModel = $(if ($row.PricingModel) { $row.PricingModel } else { $null }); chargeType = $(if ($row.ChargeType) { $row.ChargeType } else { $null }); cost = $row.Cost; quantity = $row.Quantity; view = $cv.view } }
+                    $costDetailStatus += [pscustomobject][ordered]@{ scope = $cv.scope; view = $cv.view; grouping = $how; ok = $true; rows = @($dr.rows).Count; pricingModelRefused = $pmRefused }
+                    if ($dPass -eq 2) { Write-Ok "Recovered the billed-hours query on the second pass: $($cv.scope)." }
+                } elseif ("$($dr.status)" -match '^HTTP 429' -and $dPass -eq 1) {
+                    [void]$dDeferred.Add(@{ cv = $cv; step = $dStep })
+                } else {
+                    $costDetailStatus += [pscustomobject][ordered]@{ scope = $cv.scope; view = $cv.view; grouping = $how; ok = $false; rows = 0; status = "$($dr.status)"; pricingModelRefused = $pmRefused }
+                }
             }
         }
         $dOk = @($costDetailStatus | Where-Object { $_.ok }); $dBad = @($costDetailStatus | Where-Object { -not $_.ok })
@@ -2353,11 +2503,31 @@ if (-not $SkipCosts -and -not $script:AuthBroken) {
             $vmWithHours = @($costDetail | Where-Object { $_.resourceId -match '/virtualmachines/' -and $_.quantity -gt 0 } | ForEach-Object { $_.resourceId } | Sort-Object -Unique).Count
             Write-Ok "Billed hours pulled for $vmWithHours VM(s) in $($dOk.Count) scope(s) - what separates a discounted host from one that ran part of the month."
             $withPm = @($costDetail | Where-Object { $_.pricingModel })
+            $hasCt = @($costDetail | Where-Object { $_.chargeType }).Count -gt 0
             if ($withPm.Count -gt 0) {
-                $pmLine = @($withPm | Group-Object pricingModel | Sort-Object Name | ForEach-Object { $c = 0.0; $q = 0.0; foreach ($x in $_.Group) { $c += $x.cost; $q += $x.quantity }; "$($_.Name) $([Math]::Round($c, 2)) for $([Math]::Round($q)) h" }) -join '; '
-                Write-Ok "Compute by pricing model ($costCurrency, every VM in the session-host resource groups): $pmLine."
+                # hours by pricing model are counted on Usage rows where the charge type is known; cost adds every row
+                $pmLine = @($withPm | Group-Object pricingModel | Sort-Object Name | ForEach-Object { $c = 0.0; $q = 0.0; foreach ($x in $_.Group) { $c += $x.cost; if (-not $hasCt -or "$($x.chargeType)" -eq 'Usage') { $q += $x.quantity } }; "$($_.Name) $([Math]::Round($c, 2)) for $([Math]::Round($q)) h" }) -join '; '
+                Write-Ok "Compute by pricing model ($costCurrency, every VM in the session-host resource groups$(if ($hasCt) { ', hours from Usage rows' })): $pmLine."
                 Write-Info "The reservation and savings plan INVENTORY and its utilization are bought at a billing scope outside these resource groups - ask for them (Cost Management > Reservations / Savings plans)."
             } else { Write-Info "This offer does not return a pricing model per VM (grouping refused) - hours are recorded without the OnDemand / Reservation / SavingsPlan split." }
+            if ($hasCt) {
+                $ctLine = @($costDetail | Where-Object { $_.chargeType } | Group-Object chargeType | Sort-Object Name | ForEach-Object { "$($_.Name) $(@($_.Group).Count) row(s)" }) -join '; '
+                Write-Info "Charge types in the billed-hours rows: $ctLine."
+            }
+            # a VM cannot bill more hours than the month holds; when it does, say which pricing models are on it
+            $vmHours = @{}; $vmModels = @{}
+            foreach ($x in $costDetail) {
+                if ($x.resourceId -notmatch '/virtualmachines/') { continue }
+                if ($hasCt -and "$($x.chargeType)" -and "$($x.chargeType)" -ne 'Usage') { continue }
+                $vmHours[$x.resourceId] = [double](Coalesce $vmHours[$x.resourceId] 0) + [double]$x.quantity
+                if ($x.pricingModel) { $vmModels[$x.resourceId] = @(@($vmModels[$x.resourceId]) + @("$($x.pricingModel)") | Where-Object { $_ } | Select-Object -Unique) }
+            }
+            $overVms = @($vmHours.Keys | Where-Object { $vmHours[$_] -gt 1.02 * $script:HoursInMonth })
+            if ($overVms.Count -gt 0) {
+                $overModels = @($overVms | ForEach-Object { @($vmModels[$_]) } | Where-Object { $_ } | Select-Object -Unique | Sort-Object)
+                $overMax = [Math]::Round((@($overVms | ForEach-Object { $vmHours[$_] }) | Measure-Object -Maximum).Maximum)
+                Write-Warn2 "$($overVms.Count) VM(s) report more billed hours than the month holds ($($script:HoursInMonth) h; the most is $overMax h)$(if ($overModels.Count -gt 0) { ", every one with $($overModels -join ' / ') hours on it" }). The amortized view has returned savings plan usage at twice its hours before; costDetail keeps the rows as Azure returned them, with the charge type, and hoursInMonth is recorded so a reader caps instead of guessing."
+            }
         }
         foreach ($b in ($dBad | Select-Object -First 4)) { Write-Info "Billed-hours query for $($b.scope) was refused ($($b.status)) - the cost model falls back to inferring hours from cost there." }
     }
@@ -2366,10 +2536,24 @@ if (-not $SkipCosts -and -not $script:AuthBroken) {
     if ($costByResource.Count -gt 0 -and -not $script:AuthBroken -and -not $costStopped) {
         try {
             $meterRows = @()
+            $mThrottled = @()
             foreach ($sub in ($bySub.Keys | Sort-Object)) {
                 $rgs = @($bySub[$sub] | Sort-Object -Unique)
                 try { $mr = Get-MeterRateRows -Scope "/subscriptions/$sub" -ResourceGroupFilter $rgs } catch { $mr = @{ ok = $false; status = "error: $($_.Exception.Message)" } }
-                if ($mr.ok) { $meterRows += @($mr.rows) } else { Write-Info "Meter-level cost query for subscription $sub was refused ($($mr.status)) - the agreement discount is measured from the other subscriptions, if any." }
+                if ($mr.ok) { $meterRows += @($mr.rows) }
+                elseif ("$($mr.status)" -match '^HTTP 429') { $mThrottled += $sub }
+                else { Write-Info "Meter-level cost query for subscription $sub was refused ($($mr.status)) - the agreement discount is measured from the other subscriptions, if any." }
+            }
+            if ($mThrottled.Count -gt 0) {
+                # v0.23: a throttled meter query gets the same second pass as the resource-level pull
+                Write-Warn2 "Cost Management kept throttling the meter-level query on $($mThrottled.Count) subscription(s). Cooling down 90s, then trying them once more..."
+                if ($env:MODELER_FAST_RETRY -ne '1') { Start-Sleep -Seconds 90 }
+                foreach ($sub in $mThrottled) {
+                    $rgs = @($bySub[$sub] | Sort-Object -Unique)
+                    try { $mr = Get-MeterRateRows -Scope "/subscriptions/$sub" -ResourceGroupFilter $rgs } catch { $mr = @{ ok = $false; status = "error: $($_.Exception.Message)" } }
+                    if ($mr.ok) { $meterRows += @($mr.rows); Write-Ok "Recovered the meter-level query on the second pass: subscription $sub." }
+                    else { Write-Info "Meter-level cost query for subscription $sub was refused ($($mr.status)) - the agreement discount is measured from the other subscriptions, if any." }
+                }
             }
             $byMeter = @{}
             foreach ($r in $meterRows) {
@@ -2385,7 +2569,7 @@ if (-not $SkipCosts -and -not $script:AuthBroken) {
                 if ($null -eq $retail -or $retail.price -le 0) { $meterFindings.Add([pscustomobject]@{ Meter = $mm.Meter; MeterId = $mm.MeterId; Cost = [Math]::Round($mm.Cost, 2); Quantity = [Math]::Round($mm.Quantity, 3); EffectiveUnit = [Math]::Round($mm.Cost / $mm.Quantity, 6); RetailUnit = $null; Unit = ''; Kind = 'unknown'; DiscountPct = $null; Note = 'no retail price found for this meter' }); continue }
                 $eff = $mm.Cost / $mm.Quantity
                 $disc = [Math]::Round(100.0 * (1.0 - $eff / $retail.price), 1)
-                $kind = if ($retail.service -match '(?i)virtual machines') { 'compute' } elseif ($retail.product -match '(?i)managed disks|disks') { 'disk' } elseif ($retail.service -match '(?i)storage') { 'storage' } else { 'other' }
+                $kind = if ($retail.service -match '(?i)virtual machines') { 'compute' } elseif ($retail.product -match '(?i)managed disks|disks') { 'disk' } elseif ($retail.service -match '(?i)storage|netapp') { 'storage' } else { 'other' }
                 $note = if ($disc -lt -5 -or $disc -gt 90) { 'effective and retail units do not reconcile (quantity unit differs from the retail unit); excluded from the average' } else { '' }
                 $meterFindings.Add([pscustomobject]@{ Meter = $mm.Meter; MeterId = $mm.MeterId; Cost = [Math]::Round($mm.Cost, 2); Quantity = [Math]::Round($mm.Quantity, 3); EffectiveUnit = [Math]::Round($eff, 6); RetailUnit = $retail.price; Unit = $retail.unit; Kind = $kind; DiscountPct = $disc; Note = $note })
             }
@@ -2462,9 +2646,17 @@ if ($storageCandidates.Count -gt 0) {
             Kind = $_.Kind; Sku = $_.Sku; BillingModel = $_.BillingModel; Region = $_.Region; RG = $_.RG
             ProvisionedGb = $_.ProvisionedGb; UsedGb = $_.UsedGb; UsedSource = $_.UsedSource
             ProvisionedIops = $_.ProvisionedIops; ThroughputMibps = $_.ThroughputMibps
+            VolumeQuotaGb = $_.VolumeQuotaGb; Volumes = $_.Volumes; SmbVolumes = $_.SmbVolumes; ProfileVolumes = $_.ProfileVolumes; NetworkFeatures = $_.NetworkFeatures
             Classification = $_.Classification; Evidence = $_.Evidence; Confidence = $_.Confidence
             ServesPools = (@($_.ServesPools) -join '; ')
-            ActualMo = $(if ($costLookup.ContainsKey("$($_.ResourceId)".ToLowerInvariant())) { [Math]::Round($costLookup["$($_.ResourceId)".ToLowerInvariant()], 2) } else { '' })
+            ActualMo = $(
+                $ridL = "$($_.ResourceId)".ToLowerInvariant()
+                if ($costLookup.ContainsKey($ridL)) { [Math]::Round($costLookup[$ridL], 2) }
+                elseif ($_.Kind -match 'NetApp') {
+                    $sumV = 0.0; $hitV = $false
+                    foreach ($ck in $costLookup.Keys) { if ($ck.StartsWith($ridL + '/')) { $sumV += $costLookup[$ck]; $hitV = $true } }
+                    if ($hitV) { [Math]::Round($sumV, 2) } else { '' }
+                } else { '' })
             Notes = "$($_.Notes)$(if ($_.TierNote) { "; $($_.TierNote)" })".TrimStart('; ')
         }
     } | Export-Csv -Path $ledgerFile -NoTypeInformation
@@ -2498,7 +2690,7 @@ Write-Ok "Model written: $OutFile ($($deployments.Count) deployments$(if ($empty
 $vmRgGroups = @($vmSpecs.Keys | ForEach-Object { ($_ -split '/')[4] } | Group-Object | Sort-Object Count -Descending)
 if ($vmRgGroups.Count -gt 0) {
     Write-Host ""
-    Write-Info "Session-host VMs live in these resource groups (Cost Management: filter Resource group to this list, Service name = Virtual Machines + Storage):"
+    Write-Info "Session-host VMs live in these resource groups (Cost Management: filter Resource group to this list, Service name = Virtual Machines + Storage + Azure NetApp Files):"
     foreach ($g in $vmRgGroups) { Write-Host ("      {0}  ({1} VM(s))" -f $g.Name, $g.Count) -ForegroundColor Gray }
 }
 Write-Info "After import, touch up: RDP egress GB (10), custom-image VM hours, any '(no usage data)' pools."
@@ -2547,7 +2739,10 @@ try {
             workspacesNotQueried_tokenFailure = @($script:TokenFailedWs.Keys)
             workspacesBlockedByNetwork = @($script:NetBlockedWs.Keys)
             poolWorkspaces = @($poolWorkspaces.Keys | ForEach-Object { [ordered]@{ poolId = $_; workspaces = @($poolWorkspaces[$_]) } })
+            poolDiagnostics = @($poolDiag.Keys | ForEach-Object { [ordered]@{ poolId = $_; settings = $poolDiag[$_].settings; workspaceSettings = $poolDiag[$_].workspaceSettings; connectionEnabled = [bool]$poolDiag[$_].connectionEnabled; settingsRead = [bool]$poolDiag[$_].read } })
         }
+        hostStatus = @($poolHostStats.Keys | ForEach-Object { [ordered]@{ poolId = $_; hosts = $poolHostStats[$_].hosts; assigned = $poolHostStats[$_].assigned; statuses = $poolHostStats[$_].statuses } })
+        hoursInMonth = $(if (Get-Variable -Name HoursInMonth -Scope Script -ErrorAction SilentlyContinue) { $script:HoursInMonth } else { $null })
         throttle = [ordered]@{
             mode = 'one Cost Management query per subscription (ResourceGroupName filter), per-resource-group fallback, Retry-After honored, second pass after 90s cooldown'
             hits = $script:Throttle.Hits; waitedSeconds = $script:Throttle.WaitedSeconds

@@ -12,6 +12,12 @@ $saGen   = '/subscriptions/s1/resourcegroups/rg-stor/providers/microsoft.storage
 #   s2 -> subscription-level query refused (403) -> per-RG fallback -> rg-anf
 #         throttled through the whole first pass -> recovered on the second pass
 $anfPool = '/subscriptions/s2/resourcegroups/rg-anf/providers/microsoft.netapp/netappaccounts/anf1/capacitypools/pool1'
+# v0.23: a second capacity pool in the same group holds one profile volume among three application volumes
+# (classified Unknown, not Profiles) and bills on its volumes rather than the pool (rolled up to the pool row).
+$anfPool2 = '/subscriptions/s2/resourcegroups/rg-anf/providers/microsoft.netapp/netappaccounts/anf1/capacitypools/pool2'
+$saBlob  = '/subscriptions/s1/resourcegroups/rg-stor/providers/microsoft.storage/storageaccounts/stblobonly'   # v0.23: no file service, never listed
+$global:CostFilterSvcs = @()   # v0.23: ServiceName filter values seen on the s1 subscription query
+$global:DetailChargeTypeCalls = 0   # v0.23: detail queries that asked for the ChargeType grouping
 # v0.20: two more pools sharing rg2 (density floor + single-session rule + shared-RG cost split)
 $poolTinyId   = '/subscriptions/s1/resourcegroups/rg2/providers/microsoft.desktopvirtualization/hostpools/PoolTiny'
 $poolSingleId = '/subscriptions/s1/resourcegroups/rg2/providers/microsoft.desktopvirtualization/hostpools/PoolSingle'
@@ -56,9 +62,9 @@ function Invoke-AzRestMethod {
         $q = $argBody.query
         if ($q -match 'sessionhosts') {
             $data = @(
-                @{ id = "$poolAId/sessionhosts/sh1"; vmId = '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm1' },
-                @{ id = "$poolAId/sessionhosts/sh2"; vmId = '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm2' },
-                @{ id = "$poolAId/sessionhosts/sh3"; vmId = '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm3' },
+                @{ id = "$poolAId/sessionhosts/sh1"; vmId = '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm1'; assigned = $true; status = 'Available' },
+                @{ id = "$poolAId/sessionhosts/sh2"; vmId = '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm2'; assigned = $false; status = 'Unavailable' },
+                @{ id = "$poolAId/sessionhosts/sh3"; vmId = '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm3'; assigned = $false; status = 'Available' },
                 # v0.20: two pools SHARE rg2 - one with a session limit that computes below the
                 # Modeler's 0.1 density floor, one single-user pooled (limit 1)
                 @{ id = "$poolTinyId/sessionhosts/sh4"; vmId = '/subscriptions/s1/resourcegroups/rg2/providers/microsoft.compute/virtualmachines/vm4' },
@@ -90,15 +96,22 @@ function Invoke-AzRestMethod {
             foreach ($n in 12, 13, 14, 15, 16, 17) { $data += @{ id = "/subscriptions/s1/resourcegroups/rg3/providers/microsoft.compute/disks/avd-b2-$n-osdisk"; diskSizeGb = 512; diskSku = 'StandardSSD_LRS' } }
         } elseif ($q -match 'storageaccounts') {
             $data = @(
-                @{ id = $saProf; name = 'stprofiles'; resourceGroup = 'rg-stor'; location = 'eastus'; accountKind = 'FileStorage'; skuName = 'Premium_ZRS' },
-                @{ id = $saGen;  name = 'stgen';      resourceGroup = 'rg-stor'; location = 'eastus'; accountKind = 'StorageV2';   skuName = 'Standard_LRS' }
+                @{ id = $saProf; name = 'stprofiles'; resourceGroup = 'rg-stor'; location = 'eastus'; accountKind = 'FileStorage'; skuName = 'Premium_ZRS'; fileEndpoint = 'https://stprofiles.file.core.windows.net/' },
+                @{ id = $saGen;  name = 'stgen';      resourceGroup = 'rg-stor'; location = 'eastus'; accountKind = 'StorageV2';   skuName = 'Standard_LRS'; fileEndpoint = 'https://stgen.file.core.windows.net/' },
+                @{ id = $saBlob; name = 'stblobonly'; resourceGroup = 'rg-stor'; location = 'eastus'; accountKind = 'BlockBlobStorage'; skuName = 'Premium_LRS'; fileEndpoint = '' }
             )
         } elseif ($q -match 'capacitypools/volumes') {
             $data = @(@{ id = "$anfPool/volumes/anfprof"
                          name = 'anf1/pool1/anfprof'; resourceGroup = 'rg-anf'; location = 'eastus'
-                         provisionedBytes = 2199023255552; protocols = @('CIFS'); serviceLevel = 'Premium' })
+                         provisionedBytes = 2199023255552; protocols = @('CIFS'); serviceLevel = 'Premium'; networkFeatures = 'Standard' })
+            # v0.23: pool2 = one UPD volume + three application volumes (two SMB, one NFS), one on Basic network features
+            $data += @{ id = "$anfPool2/volumes/upd-west"; name = 'anf1/pool2/upd-west'; resourceGroup = 'rg-anf'; location = 'eastus'; provisionedBytes = 1099511627776; protocols = @('CIFS'); serviceLevel = 'Standard'; networkFeatures = 'Standard' }
+            $data += @{ id = "$anfPool2/volumes/app-a"; name = 'anf1/pool2/app-a'; resourceGroup = 'rg-anf'; location = 'eastus'; provisionedBytes = 1099511627776; protocols = @('CIFS'); serviceLevel = 'Standard'; networkFeatures = 'Basic' }
+            $data += @{ id = "$anfPool2/volumes/app-b"; name = 'anf1/pool2/app-b'; resourceGroup = 'rg-anf'; location = 'eastus'; provisionedBytes = 1099511627776; protocols = @('CIFS'); serviceLevel = 'Standard'; networkFeatures = 'Standard' }
+            $data += @{ id = "$anfPool2/volumes/app-nfs"; name = 'anf1/pool2/app-nfs'; resourceGroup = 'rg-anf'; location = 'eastus'; provisionedBytes = 549755813888; protocols = @('NFSv3'); serviceLevel = 'Standard'; networkFeatures = 'Standard' }
         } elseif ($q -match 'capacitypools') {
-            $data = @(@{ id = $anfPool; name = 'anf1/pool1'; poolBytes = 4398046511104; serviceLevel = 'Premium' })
+            $data = @(@{ id = $anfPool; name = 'anf1/pool1'; poolBytes = 4398046511104; serviceLevel = 'Premium' },
+                      @{ id = $anfPool2; name = 'anf1/pool2'; poolBytes = 4398046511104; serviceLevel = 'Standard' })
         } else {
             $data = @(
                 @{ id = $poolAId; name = 'PoolA'; resourceGroup = 'rg1'; location = 'eastus'; subscriptionId = 's1'; hostPoolType = 'Pooled'; maxSessionLimit = 10; preferredAppGroupType = 'Desktop'; startVMOnConnect = $true },
@@ -123,6 +136,10 @@ function Invoke-AzRestMethod {
     if ($Method -eq 'GET' -and $Path -like '*diagnosticSettings*') {
         if ($Path -like "$poolAId*") {
             return [pscustomobject]@{ StatusCode = 200; Content = (@{ value = @(@{ properties = @{ workspaceId = $wsId } }, @{ properties = @{ workspaceId = $wsId2 } }) } | ConvertTo-Json -Depth 10) }
+        }
+        # v0.23: PoolSingle has a setting to ws1 that carries Checkpoint only - no Connection category, so no usage can ever flow
+        if ($Path -like "$poolSingleId*") {
+            return [pscustomobject]@{ StatusCode = 200; Content = (@{ value = @(@{ properties = @{ workspaceId = $wsId; logs = @(@{ category = 'Checkpoint'; enabled = $true }, @{ category = 'Connection'; enabled = $false }) } }) } | ConvertTo-Json -Depth 10) }
         }
         return [pscustomobject]@{ StatusCode = 200; Content = (@{ value = @() } | ConvertTo-Json -Depth 10) }
     }
@@ -163,14 +180,27 @@ function Invoke-AzRestMethod {
         if (($gNames -contains 'ResourceId') -and $null -ne $pl.dataset.aggregation.totalQuantity) {
             $global:DetailCalls++
             $withPm = ($gNames -contains 'PricingModel')
+            $withCt = ($gNames -contains 'ChargeType')
+            if ($withCt) { $global:DetailChargeTypeCalls++ }
             if ($Path -like '*resourcegroups/rg-anf*') {
                 if ($withPm) { return [pscustomobject]@{ StatusCode = 400; Content = ('{"error":{"message":"Invalid query definition: Invalid dataset grouping: ' + "'PricingModel'" + '; valid values: ' + (@(1..40 | ForEach-Object { "'Dimension$_'" }) -join ',') + ",'LastValidValue'" + '"}}') } }
                 $c = @{ properties = @{ columns = @(@{name='Cost'},@{name='UsageQuantity'},@{name='ResourceId'},@{name='Currency'}); rows = @() } }
                 return [pscustomobject]@{ StatusCode = 200; Content = ($c | ConvertTo-Json -Depth 10) }
             }
             $drows = @()
+            if ($withCt) {
+                # v0.23: the amortized view adds a second row to savings plan usage (vm2: 300 h twice, cost on one) and
+                # vm3 shows the doubled-hours shape seen live (1,440 h in a 720-hour month, every row a Usage row)
+                $drows += ,@(60.50, 200, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm1', 'OnDemand', 'Usage', 'USD')
+                $drows += ,@(40.00, 500, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm1', 'Reservation', 'Usage', 'USD')
+                $drows += ,@(50.25, 300, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm2', 'SavingsPlan', 'Usage', 'USD')
+                $drows += ,@(0.00, 300, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm2', 'SavingsPlan', 'UnusedSavingsPlan', 'USD')
+                $drows += ,@(30.00, 1440, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm3', 'SavingsPlan', 'Usage', 'USD')
+                $c = @{ properties = @{ columns = @(@{name='Cost'},@{name='UsageQuantity'},@{name='ResourceId'},@{name='PricingModel'},@{name='ChargeType'},@{name='Currency'}); rows = $drows } }
+                return [pscustomobject]@{ StatusCode = 200; Content = ($c | ConvertTo-Json -Depth 10) }
+            }
             $drows += ,@(60.50, 200, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm1', 'OnDemand', 'USD')
-            $drows += ,@(40.00, 544, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm1', 'Reservation', 'USD')
+            $drows += ,@(40.00, 500, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm1', 'Reservation', 'USD')
             $drows += ,@(50.25, 300, '/subscriptions/s1/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm2', 'SavingsPlan', 'USD')
             $c = @{ properties = @{ columns = @(@{name='Cost'},@{name='UsageQuantity'},@{name='ResourceId'},@{name='PricingModel'},@{name='Currency'}); rows = $drows } }
             return [pscustomobject]@{ StatusCode = 200; Content = ($c | ConvertTo-Json -Depth 10) }
@@ -191,6 +221,7 @@ function Invoke-AzRestMethod {
             # v0.19 fast path: one subscription-level query, filtered to the RGs that matter.
             $global:CostS1SubCalls++
             try { $global:CostFilterRGs = @((($Payload | ConvertFrom-Json).dataset.filter.and | Where-Object { $_.dimensions.name -eq 'ResourceGroupName' }).dimensions.values) } catch { }
+            try { $global:CostFilterSvcs = @((($Payload | ConvertFrom-Json).dataset.filter.and | Where-Object { $_.dimensions.name -eq 'ServiceName' }).dimensions.values) } catch { }
             if ($global:CostS1SubCalls -eq 1) {
                 return [pscustomobject]@{ StatusCode = 429; Content = $throttled; Headers = @{ 'Retry-After' = '7' } }
             }
@@ -233,6 +264,8 @@ function Invoke-AzRestMethod {
                 return [pscustomobject]@{ StatusCode = 400; Content = '{"error":{"message":"Amortized cost is not supported for this offer type."}}' }
             }
             $rows += ,@(77.00, $anfPool.ToLower(), 'USD')
+            $rows += ,@(30.00, "$anfPool2/volumes/upd-west".ToLower(), 'USD')
+            $rows += ,@(25.50, "$anfPool2/volumes/app-a".ToLower(), 'USD')
         } elseif ($Path -like '*resourcegroups/rg-stor*') {
             $rows += ,@(42.00, $saProf.ToLower(), 'USD')
         } else {
@@ -264,7 +297,7 @@ function Get-AzAccessToken {
 }
 function Invoke-RestMethod {
     param($Method, $Uri, $Headers, $ContentType, $Body, $TimeoutSec)
-    if ("$Uri" -match 'modeler-avd/VERSION') { return 'v0.22.1' }   # stale-copy self-check: report current
+    if ("$Uri" -match 'modeler-avd/VERSION') { return 'v0.23' }   # stale-copy self-check: report current
     if ("$Uri" -match 'prices\.azure\.com') {
         # v0.21: public retail prices by meter id. D8s v5 retail 0.2533/h (billed 0.2026 -> 20% under);
         # E20 LRS Disk retail 38.40/month (billed 30.60 -> 20.3% under); the files meter has no entry.
@@ -309,7 +342,7 @@ Remove-Item /tmp/test-model*.* -Force -ErrorAction SilentlyContinue
 $env:MODELER_FAST_RETRY = '1'   # v0.19: skip every throttle wait and the 90s cooldown in the harness
 & "$PSScriptRoot/../Get-NerdioModelerJson.ps1" -SkipDownload -OutFile /tmp/test-model.json -ModelName 'TEST'
 # snapshot run 1's counters, then run again with a token relay that never answers (v0.20)
-$run1 = @{ LaTokenCalls = $global:LaTokenCalls; CostS1SubCalls = $global:CostS1SubCalls; CostS2SubCalls = $global:CostS2SubCalls; CostAnfCalls = $global:CostAnfCalls; CostFilterRGs = @($global:CostFilterRGs); TenantCalls = $global:TenantCalls; HashWs1Calls = $global:HashWs1Calls; MeterCalls = $global:MeterCalls }
+$run1 = @{ LaTokenCalls = $global:LaTokenCalls; CostS1SubCalls = $global:CostS1SubCalls; CostS2SubCalls = $global:CostS2SubCalls; CostAnfCalls = $global:CostAnfCalls; CostFilterRGs = @($global:CostFilterRGs); CostFilterSvcs = @($global:CostFilterSvcs); TenantCalls = $global:TenantCalls; HashWs1Calls = $global:HashWs1Calls; MeterCalls = $global:MeterCalls; DetailChargeTypeCalls = $global:DetailChargeTypeCalls }
 # v0.21: the same tenant with -NoSlotMerge - the slot pools stay separate deployments
 $global:LaTokenCalls = 3; $global:CostS1SubCalls = 0; $global:CostS2SubCalls = 0; $global:CostAnfCalls = 0; $global:TenantCalls = 1; $global:HashWs1Calls = 1
 Write-Host "`n--- NO-MERGE RUN: -NoSlotMerge ---"
@@ -358,6 +391,7 @@ $lProf = $ledger | Where-Object { $_.Share -eq 'profiles01' }
 $lUser = $ledger | Where-Object { $_.Share -eq 'userprofiles' }
 $lMsix = $ledger | Where-Object { $_.Share -eq 'msixapps' }
 $lAnf  = $ledger | Where-Object { $_.Share -eq 'pool1' }
+$lAnf2 = $ledger | Where-Object { $_.Share -eq 'pool2' }
 Remove-Item /tmp/zipcheck -Recurse -Force -ErrorAction SilentlyContinue
 $zipOk = Test-Path /tmp/test-model.zip
 if ($zipOk) { Expand-Archive /tmp/test-model.zip -DestinationPath /tmp/zipcheck -Force }
@@ -379,19 +413,19 @@ $checks = [ordered]@{
     'NO storage deployments at all'     = (@($m.deployments | Where-Object { $_.name -like '*FSLogix*' -or $_.name -like '*storage*' }).Count -eq 0)
     'every deployment fsLogix off'      = (@($m.deployments | Where-Object { $_.fsLogix.enabled -eq $true }).Count -eq 0)
     'data share never a candidate'      = (@($ledger | Where-Object { $_.Share -eq 'data' }).Count -eq 0)
-    'ledger: 4 rows, all classified'    = (@($ledger).Count -eq 4 -and @($ledger | Where-Object { $_.Classification }).Count -eq 4)
+    'ledger: 5 rows, all classified'    = (@($ledger).Count -eq 5 -and @($ledger | Where-Object { $_.Classification }).Count -eq 5)
     'ledger: profiles01 high logs-ip'   = ($lProf.Classification -eq 'Profiles' -and $lProf.Evidence -eq 'logs-ip' -and $lProf.Confidence -eq 'high' -and $lProf.ServesPools -eq 'PoolA')
     'ledger: userprofiles used-basis'   = ($lUser.Classification -eq 'Profiles' -and $lUser.BillingModel -eq 'Used' -and $lUser.Evidence -eq 'name-match')
     'ledger: msix classified appattach' = ($lMsix.Classification -eq 'AppAttach')
     'ledger: anf capacity pool 4096'    = ($lAnf.Classification -eq 'Profiles' -and $lAnf.ProvisionedGb -eq '4096' -and $lAnf.BillingUnit -match 'capacity pool' -and $lAnf.Notes -match 'anfprof')
     'ledger: stprofiles ActualMo 42'    = ($lProf.ActualMo -eq '42')
-    'census line printed'               = ($log -match 'Storage census: 2 account\(s\) found, 0 blocked by the token failure, 0 skipped')
-    'ledger-only policy line printed'   = ($log -match 'Storage policy: all 4 store\(s\) recorded in the storage ledger')
+    'census line printed'               = ($log -match 'Storage census: 3 account\(s\) found, 1 with no file service \(not checked\), 0 blocked by the token failure, 0 skipped' -and $log -notmatch 'stblobonly')
+    'ledger-only policy line printed'   = ($log -match 'Storage policy: all 5 store\(s\) recorded in the storage ledger')
     'ActualMo: PoolA 195.75 (id + naming)'  = ($rowPoolA.ActualMo -eq '195.75' -and $rowPoolA.ActualBasis -eq 'by id + host naming (hosts rebuilt)' -and $rowPoolA.Flags -match 'ActualMo includes 35 for 1 VM\(s\) \(and their disks\) named like this pool.s hosts that are not current hosts - hosts rebuilt since the billing month' -and $rowPoolA.Flags -notmatch 'split by host count')
     'ActualMo: rg2 shared stem split 15/15' = ($rowTiny.ActualMo -eq '35' -and $rowSingle.ActualMo -eq '25' -and $rowTiny.ActualBasis -eq 'by id + host naming (hosts rebuilt; part split across pools sharing a name pattern)' -and $rowSingle.Flags -match 'ActualMo includes 15 for 1 VM\(s\).*; 15 of it split by host count with other pools sharing the name pattern \(estimate\)')
     'ActualMo: empty pool blank basis'      = ($rowEmpty.ActualMo -eq '0' -and $rowEmpty.ActualBasis -eq '')
     'ActualMo: image VM never swept in'     = ($log -match 'VM/disk spend matching no pool.s host naming: 54 \(listed below\)' -and $log -match 'Not attributed: 54 of VM/disk spend in rg1 matches no pool.s host naming \(2 item\(s\); top: img-builder 50, img-builder-osdisk 4\)' -and @($rawJson.costUnattributed).Count -eq 1 -and $rawJson.costUnattributed[0].total -eq 54)
-    'cost: summary explains the split'      = ($log -match 'Attributed to session hosts \+ disks: 935\.75 \(870\.75 by resource id; 65 by host naming to VMs that were rebuilt since the billing month, of which 30 is split by host count across pools sharing a name pattern\)' -and $log -match 'Storage accounts in those groups: 119' -and $log -match 'Hosts were rebuilt since the billing month in 3 pool\(s\)')
+    'cost: summary explains the split'      = ($log -match 'Attributed to session hosts \+ disks: 935\.75 \(870\.75 by resource id; 65 by host naming to VMs that were rebuilt since the billing month, of which 30 is split by host count across pools sharing a name pattern\)' -and $log -match 'Storage accounts and NetApp capacity pools in those groups: 174\.5' -and $log -match 'Hosts were rebuilt since the billing month in 3 pool\(s\)')
     'token: retried, then cached (3 asks)'  = ($run1.LaTokenCalls -eq 3 -and $log -match 'Azure did not issue a Log Analytics token \(ManagedIdentityCredential authentication failed' -and $log -match 'waiting 5s, then asking again \(attempt 1 of 6\)' -and $log -match 'waiting 10s, then asking again \(attempt 2 of 6\)' -and $log -match 'Log Analytics token issued on attempt 3')
     'PoolTiny: density floored to 0.1'      = ($tiny.workload.maxUsersPerVCpu -eq 0.1 -and $tiny.experience -eq 1 -and $rowTiny.Density -eq '0.1' -and $rowTiny.Flags -match 'density raised to the Modeler minimum 0\.1')
     'PoolSingle: exp 3, density 1.0'        = ($single.experience -eq 3 -and $single.workload.maxUsersPerVCpu -eq 1 -and $single.workload.disk.size -eq 128 -and $single.workload.disk.type -eq 'Standard_LRS' -and $rowSingle.Flags -notmatch 'density from session limit' -and $rowSingle.Flags -match 'disk 127GB snapped up to 128GB tier')
@@ -401,7 +435,7 @@ $checks = [ordered]@{
     'dead run: workspaces named NOT QUERIED' = (([regex]::Matches($log2, 'NOT QUERIED - Azure would not issue a Log Analytics token')).Count -eq 2 -and $log2 -match 'Share->pool evidence NOT COLLECTED')
     'dead run: gave up after 2 budgets (12)' = ($global:LaTokenCalls -eq 12 -and $log2 -match 'attempt 5 of 6' -and $log2 -notmatch 'attempt 6 of 6')
     'dead run: file says so everywhere'     = ($m2.description -match 'USAGE NOT COLLECTED' -and $m2.description.Length -le 60 -and $row2PoolA.Flags -match 'usage NOT collected this run \(no Log Analytics token - re-run\); users set to 1' -and $row2PoolA.PeakUsers -eq '0' -and (@($m2.deployments | Where-Object { $_.name -eq 'PoolA (no usage data)' })).Count -eq 1)
-    'dead run: rawdata telemetry block'     = ($raw2.telemetry.collected -eq $false -and @($raw2.telemetry.workspacesNotQueried_tokenFailure).Count -eq 2 -and @($raw2.telemetry.poolWorkspaces).Count -eq 1)
+    'dead run: rawdata telemetry block'     = ($raw2.telemetry.collected -eq $false -and @($raw2.telemetry.workspacesNotQueried_tokenFailure).Count -eq 2 -and @($raw2.telemetry.poolWorkspaces).Count -eq 2)
     'no module: install steps, clean stop'  = ($log3 -match 'The Az.Accounts PowerShell module is not installed on this machine' -and $log3 -match 'Install-Module Az.Accounts -Scope CurrentUser' -and $log3 -match 'Connect-AzAccount' -and $log3 -notmatch 'not recognized' -and -not (Test-Path /tmp/test-model-nomod.json))
     'dead run: rest of the run completed'   = ((Test-Path /tmp/test-model-dead.zip) -and $log2 -match 'Import pre-flight: 4/4 deployments pass' -and $log2 -match 'Storage ledger written' -and $log2 -match 'Model written')
     'admin tasks on pool deployment'    = (@($a.administrative.tasks.'2').Count -eq 16)
@@ -409,8 +443,8 @@ $checks = [ordered]@{
     'console log captured + clean'      = ($log -match 'Assembling deployments' -and $log -notmatch [char]27)
     'no raw-export failure in log'      = ($log -notmatch 'Raw data export failed' -and $log -match 'Raw decision data written')
     'counters exclude storage rows'     = ($log -match 'Usage found for 3 of 6 pool')
-    'rawdata sane + version + evidence' = ($null -ne $rawJson -and @($rawJson.pools).Count -eq 6 -and $rawJson.meta.version -eq 'v0.22.1' -and @($rawJson.storageCandidates).Count -eq 4 -and @($rawJson.mapEvidence).Count -ge 1)
-    'version is the first output line'  = ($log -match '(?m)^\[i\] Get-NerdioModelerJson v0\.22\.1' -and ($log.IndexOf('Get-NerdioModelerJson v0.22.1') -lt $log.IndexOf('Signed in as')))
+    'rawdata sane + version + evidence' = ($null -ne $rawJson -and @($rawJson.pools).Count -eq 6 -and $rawJson.meta.version -eq 'v0.23' -and @($rawJson.storageCandidates).Count -eq 5 -and @($rawJson.mapEvidence).Count -ge 1)
+    'version is the first output line'  = ($log -match '(?m)^\[i\] Get-NerdioModelerJson v0\.23' -and ($log.IndexOf('Get-NerdioModelerJson v0.23') -lt $log.IndexOf('Signed in as')))
     'mixed-size pool: mode wins'        = ($a.workload.vmSize -eq 'Standard_D8s_v5' -and $a.image.type -eq 1 -and $a.workload.disk.size -eq 128 -and $a.workload.disk.type -eq 'Premium_LRS')
     'no stale-copy warning (current)'   = ($log -notmatch 'THIS COPY IS STALE')
     'empty pool: out of JSON, reported' = (@($m.deployments | Where-Object { $_.name -like 'PoolEmpty*' }).Count -eq 0 -and @($m.deployments).Count -eq 4 -and $rowEmpty.Flags -match '^EMPTY - excluded' -and $rowEmpty.VmSize -eq '-' -and $rowEmpty.Window -eq '-' -and $rowEmpty.ActualMo -eq '0' -and @($rawJson.emptyPools).Count -eq 1 -and $rawJson.emptyPools[0].name -eq 'PoolEmpty' -and $log -match '1 EMPTY host pool\(s\) excluded' -and $log -match '4 deployments; 1 empty pool\(s\) excluded')
@@ -448,10 +482,18 @@ $checks = [ordered]@{
     # ---- v0.22
     'view: both recorded, refusal kept'     = (@($rawJson.costView).Count -eq 2 -and @($rawJson.costView | Where-Object { $_.scope -eq '/subscriptions/s1' -and $_.view -eq 'AmortizedCost' -and $null -eq $_.amortizedRefused }).Count -eq 1 -and @($rawJson.costView | Where-Object { $_.scope -like '*rg-anf' -and $_.view -eq 'ActualCost' -and $_.amortizedRefused -match 'Amortized cost is not supported' }).Count -eq 1)
     'view: ActualCost fallback is loud'     = ($log -match 'Cost view: ActualCost on 1 of 2 scope\(s\)' -and $log -match 'bills at ZERO on the VM' -and $log -match 'ActualCost: /subscriptions/s2/resourcegroups/rg-anf - Amortized refused: HTTP 400')
-    'detail: hours + pricing model per VM'  = (@($rawJson.costDetail).Count -eq 3 -and @($rawJson.costDetail | Where-Object { $_.resourceId -like '*/virtualmachines/vm1' -and $_.pricingModel -eq 'Reservation' -and $_.quantity -eq 544 -and $_.cost -eq 40 -and $_.view -eq 'AmortizedCost' }).Count -eq 1 -and @($rawJson.costDetail | Where-Object { $_.pricingModel -eq 'SavingsPlan' -and $_.quantity -eq 300 }).Count -eq 1)
-    'detail: printed by pricing model'      = ($log -match 'Billed hours pulled for 2 VM\(s\) in 2 scope\(s\)' -and $log -match 'Compute by pricing model \(USD, every VM in the session-host resource groups\): OnDemand 60\.5 for 200 h; Reservation 40 for 544 h; SavingsPlan 50\.25 for 300 h' -and $log -match 'reservation and savings plan INVENTORY')
-    'detail: refused grouping -> hours only' = (@($rawJson.costDetailStatus).Count -eq 2 -and @($rawJson.costDetailStatus | Where-Object { $_.scope -eq '/subscriptions/s1' -and $_.grouping -eq 'ResourceId+PricingModel' -and $_.ok -and $_.rows -eq 3 }).Count -eq 1 -and @($rawJson.costDetailStatus | Where-Object { $_.scope -like '*rg-anf' -and $_.grouping -eq 'ResourceId' -and $_.ok -and $_.view -eq 'ActualCost' -and $_.pricingModelRefused -match "Invalid dataset grouping: 'PricingModel'" -and $_.pricingModelRefused -match 'LastValidValue' }).Count -eq 1)
-    'ledger + review csv columns'           = ((($csv[0].PSObject.Properties.Name) -join ',') -match 'Pool,RG,Type,Exp,Region,VmSize,Hosts,Limit,Density,PerHostPeak,PeakUsers,MAU,Window,Days,Overtime,MergedInto,Flags,ActualMo,ActualVm,ActualDisk,ActualBasis')
+    'detail: hours + pricing model per VM'  = (@($rawJson.costDetail).Count -eq 5 -and @($rawJson.costDetail | Where-Object { $_.resourceId -like '*/virtualmachines/vm1' -and $_.pricingModel -eq 'Reservation' -and $_.chargeType -eq 'Usage' -and $_.quantity -eq 500 -and $_.cost -eq 40 -and $_.view -eq 'AmortizedCost' }).Count -eq 1 -and @($rawJson.costDetail | Where-Object { $_.pricingModel -eq 'SavingsPlan' -and $_.quantity -eq 300 }).Count -eq 2 -and @($rawJson.costDetail | Where-Object { $_.chargeType -eq 'UnusedSavingsPlan' }).Count -eq 1)
+    'detail: printed by pricing model'      = ($log -match 'Billed hours pulled for 3 VM\(s\) in 2 scope\(s\)' -and $log -match 'Compute by pricing model \(USD, every VM in the session-host resource groups, hours from Usage rows\): OnDemand 60\.5 for 200 h; Reservation 40 for 500 h; SavingsPlan 80\.25 for 1740 h' -and $log -match 'Charge types in the billed-hours rows: UnusedSavingsPlan 1 row\(s\); Usage 4 row\(s\)' -and $log -match 'reservation and savings plan INVENTORY')
+    'detail: refused grouping -> hours only' = (@($rawJson.costDetailStatus).Count -eq 2 -and @($rawJson.costDetailStatus | Where-Object { $_.scope -eq '/subscriptions/s1' -and $_.grouping -eq 'ResourceId+PricingModel+ChargeType' -and $_.ok -and $_.rows -eq 5 -and $null -eq $_.pricingModelRefused }).Count -eq 1 -and @($rawJson.costDetailStatus | Where-Object { $_.scope -like '*rg-anf' -and $_.grouping -eq 'ResourceId' -and $_.ok -and $_.view -eq 'ActualCost' -and $_.pricingModelRefused -match "ResourceId\+PricingModel\+ChargeType: HTTP 400" -and $_.pricingModelRefused -match "ResourceId\+PricingModel: HTTP 400" -and $_.pricingModelRefused -match 'LastValidValue' }).Count -eq 1 -and $run1.DetailChargeTypeCalls -eq 2)
+    'ledger + review csv columns'           = ((($csv[0].PSObject.Properties.Name) -join ',') -match 'Pool,RG,Type,Exp,Region,VmSize,Hosts,Limit,Density,PerHostPeak,PeakUsers,MAU,Window,Days,Overtime,MergedInto,Flags,Assigned,Unavailable,Telemetry,ActualMo,ActualVm,ActualDisk,ActualBasis' -and (($ledger[0].PSObject.Properties.Name) -join ',') -match 'ThroughputMibps,VolumeQuotaGb,Volumes,SmbVolumes,ProfileVolumes,NetworkFeatures,Classification')
+    # ---- v0.23
+    'netapp: in the cost filter'            = (@($run1.CostFilterSvcs).Count -eq 3 -and ($run1.CostFilterSvcs -contains 'Azure NetApp Files') -and ($run1.CostFilterSvcs -contains 'Virtual Machines') -and ($run1.CostFilterSvcs -contains 'Storage'))
+    'netapp: pool2 rolled up from volumes'  = ($lAnf2.ActualMo -eq '55.5' -and $lAnf2.ProvisionedGb -eq '4096' -and $lAnf2.BillingUnit -match 'capacity pool')
+    'netapp: volume detail on the ledger'   = ($lAnf.VolumeQuotaGb -eq '2048' -and $lAnf.Volumes -eq '1' -and $lAnf.SmbVolumes -eq '1' -and $lAnf.ProfileVolumes -eq '1' -and $lAnf.NetworkFeatures -eq 'Standard' -and $lAnf.Notes -match 'anfprof \(2048 GB quota\)' -and $lAnf2.VolumeQuotaGb -eq '3584' -and $lAnf2.Volumes -eq '4' -and $lAnf2.SmbVolumes -eq '3' -and $lAnf2.ProfileVolumes -eq '1' -and $lAnf2.NetworkFeatures -eq 'Basic, Standard' -and $lAnf2.Notes -match 'app-nfs \(512 GB quota, not SMB\)' -and $lAnf2.Notes -match 'capacity pool shared with 1 non-SMB volume' -and $lAnf2.Notes -match '1 of 3 SMB volumes named for profiles')
+    'netapp: one UPD volume is not Profiles' = ($lAnf.Classification -eq 'Profiles' -and $lAnf2.Classification -eq 'Unknown' -and $lAnf2.Evidence -eq 'none')
+    'hours: over-month VM reported'         = ($log -match '1 VM\(s\) report more billed hours than the month holds \(\d+ h; the most is 1440 h\), every one with SavingsPlan hours on it' -and $rawJson.hoursInMonth -ge 672 -and $rawJson.hoursInMonth -le 744 -and $log -match 'hoursInMonth is recorded so a reader caps')
+    'hosts: assigned + unavailable counts'  = ($rowPoolA.Assigned -eq '' -and $rowPoolA.Unavailable -eq '1' -and $rowTiny.Unavailable -eq '0' -and $rowEmpty.Telemetry -eq 'empty' -and @($rawJson.hostStatus | Where-Object { $_.poolId -eq $poolAId.ToLower() -and $_.hosts -eq 3 -and $_.assigned -eq 1 -and $_.statuses.Unavailable -eq 1 -and $_.statuses.Available -eq 2 }).Count -eq 1 -and (Get-Content /tmp/zipcheck/test-model-rawdata.json -Raw) -notmatch 'assignedUser')
+    'telemetry: why a pool has none'        = ($rowPoolA.Telemetry -eq 'logs' -and $rowTiny.Telemetry -eq 'no-setting' -and $rowTiny.Flags -match 'no telemetry \(users set to 1\): no diagnostic setting on the host pool' -and $rowSingle.Telemetry -eq 'no-connection-category' -and $rowSingle.Flags -match 'does not include the Connection log category' -and $row2PoolA.Telemetry -eq 'not-collected' -and @($rawJson.telemetry.poolDiagnostics).Count -eq 6 -and @($rawJson.telemetry.poolDiagnostics | Where-Object { $_.poolId -eq $poolSingleId.ToLower() -and $_.settings -eq 1 -and $_.workspaceSettings -eq 1 -and $_.connectionEnabled -eq $false }).Count -eq 1 -and @($rawJson.telemetry.poolDiagnostics | Where-Object { $_.poolId -eq $poolAId.ToLower() -and $_.settings -eq 2 -and $_.connectionEnabled -eq $true }).Count -eq 1)
 }
 $fail = 0
 foreach ($k in $checks.Keys) {
