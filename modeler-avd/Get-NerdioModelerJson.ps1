@@ -65,6 +65,20 @@
     ./modeler.ps1 -TimeZone 'America/Chicago' -ModelName 'Contoso - Actuals'
 
 .NOTES
+    v0.23.1 (2026-12-16). SHARE SIZING NO LONGER STALLS ON AZURE'S 100 SECOND
+    LIMIT. Field report (a 3,364-host run): the first Azure Files share stats
+    call ran into the Azure client's fixed 100 second limit, and the v0.21
+    transport retry treated the timeout as a dropped connection: three more
+    100 second waits for the same share, each announced as a "transport
+    error", before the metric fallback ever ran. Now (1) a share's used size
+    is read from the FileCapacity metric first, one call per storage account
+    for every share at once (the platform precomputes it), and the on-demand
+    stats call is the fallback for shares the metric does not report; (2) a
+    call that outlives the 100 second limit is its own case in the retry
+    wrapper: one more try for ordinary calls, none for share stats, and the
+    message says what took too long; (3) a share that could not be sized is
+    named in the census and in rawdata.json, with the count.
+
     v0.23 (2026-12-14). WHAT A 2,600-HOST, 543-SUBSCRIPTION RUN NEEDED. The
     first v0.22 export at scale (68 pools, reservations plus a savings plan,
     profiles on Azure NetApp Files) left six gaps in the cost model built
@@ -538,7 +552,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = 'v0.23' # RELEASE RULE: bump modeler-avd/VERSION in the same commit
+$ScriptVersion = 'v0.23.1' # RELEASE RULE: bump modeler-avd/VERSION in the same commit
 # Windows PowerShell 5.1 compatibility: force TLS 1.2 (old .NET Framework
 # defaults can be lower and ARM/Log Analytics require 1.2), and no PS7-only
 # syntax anywhere in this file (?? / ?. / -AsPlainText / utf8NoBOM).
@@ -597,6 +611,7 @@ function Write-Warn2{ param([string]$m) Write-Host "[!] $m" -ForegroundColor Yel
 # the window and lost a resource group's actuals on a 6-scope customer run.
 $script:Throttle = @{ Hits = 0; WaitedSeconds = 0; Services = @{}; Recovered = @() }
 $script:TransportRetries = 0
+$script:TimeoutHits = 0   # v0.23.1: calls that outlived the Azure client's fixed 100 s limit
 function Get-RetryAfterSeconds {
     # Accepts an Invoke-AzRestMethod response (.Headers), a plain hashtable of
     # headers, or an ErrorRecord from Invoke-RestMethod (.Exception.Response.Headers).
@@ -636,16 +651,23 @@ function Get-RetryAfterSeconds {
 # then the original error. Auth and HTTP-status errors are never retried here.
 function Test-CredError { param([string]$Message) [bool]($Message -match '(?i)credentials have not been set up|Connect-AzAccount|ManagedIdentityCredential') }
 function Test-TransportError { param([string]$Message) [bool]($Message -match '(?i)HttpRequestException|error occurred while sending the request|connection was (forcibly )?closed|connection reset|unable to connect|could not connect|name resolution|No such host|timed out|timeout|SSL connection|SecureChannel|socket') }
+# v0.23.1: a call that outlives the Azure client's fixed 100 s limit is not a dropped
+# connection. Azure was still working on it (share stats on a very large share, a
+# heavy cost query), and asking again at once mostly buys another 100 s wait. One
+# more try for ordinary calls, none where the caller has a faster fallback.
+function Test-TimeoutError { param([string]$Message) [bool]($Message -match '(?i)HttpClient\.Timeout|TaskCanceled|request was canceled|operation was canceled|timed out|timeout') }
 function Invoke-AzRestRetry {
     # Invoke-AzRestMethod with the 429/503 contract handled: wait what Azure asks
     # (capped at 120s; backoff 5/15/30/60/90s when no header), up to MaxAttempts
     # inside BudgetSeconds. Returns the last response either way - callers keep
     # their own status handling. Every wait is printed so a slow step never
     # looks hung. MODELER_FAST_RETRY=1 skips the sleeps (harness only).
+    # TimeoutRetries: extra tries after the 100 s client limit (0 = fail at once).
     param([string]$Method = 'GET', [string]$Path, [string]$Uri, [string]$Payload, [string]$What = 'Azure',
-          [int]$MaxAttempts = 6, [int]$BudgetSeconds = 300)
+          [int]$MaxAttempts = 6, [int]$BudgetSeconds = 300, [int]$TimeoutRetries = 1)
     $started = [DateTime]::UtcNow
     $transportTries = 0
+    $timeoutTries = 0
     for ($attempt = 1; ; $attempt++) {
         $call = @{ Method = $Method }
         if ($Uri) { $call.Uri = $Uri } else { $call.Path = $Path }
@@ -653,6 +675,14 @@ function Invoke-AzRestRetry {
         try { $resp = Invoke-AzRestMethod @call }
         catch {
             $msg = ("$($_.Exception.Message)" -split "`r?`n")[0].Trim()
+            if ((Test-TimeoutError $msg) -and -not (Test-CredError $msg)) {
+                $script:TimeoutHits++
+                if ($timeoutTries -ge $TimeoutRetries) { throw }
+                $timeoutTries++
+                Write-Info "$What call outlived the Azure client's 100 s limit ($msg) - Azure was still working on it; trying once more ($timeoutTries of $TimeoutRetries)."
+                $attempt--
+                continue
+            }
             if ((Test-TransportError $msg) -and -not (Test-CredError $msg) -and $transportTries -lt 3) {
                 $transportTries++
                 $wait = @(3, 8, 15)[$transportTries - 1]
@@ -1499,20 +1529,31 @@ Write-Info "[5/8] Discovering FSLogix profile storage (Azure Files + ANF)..."
 $storageCandidates = [System.Collections.Generic.List[object]]::new()
 $profileNameRx = '(?i)prof|fslogix|upd|userdisk|usrprof|msix|app[-_]?attach'
 # One slow account must never abort the rest, and a skipped size must never be
-# silent: stats retry once, then fall back to the Azure Monitor FileCapacity
-# metric (platform-computed - fast where on-demand stats on huge shares hit the
-# fixed 100s timeout). Whatever still fails is NAMED and counted in the census.
-function Get-FileShareUsedGbFromMetrics {
-    param([string]$AccountId, [string]$ShareName)
+# silent. v0.23.1: the used size comes from the Azure Monitor FileCapacity metric
+# first, ONE call per storage account for every share at once (the platform
+# precomputes it, so it answers in a second whatever the share holds). The
+# on-demand stats call is the fallback for a share the metric does not report;
+# on a very large share it can outlive the Azure client's fixed 100 s limit, and
+# that is one wait, never four (the transport retry used to repeat it three
+# times). Whatever still fails is NAMED and counted in the census.
+function Get-FileShareUsedGbMap {
+    # Capacity metrics are sent hourly and refreshed within a day; six hours of points, last one wins.
+    param([string]$AccountId)
+    $map = @{}
     try {
-        $uri = "$AccountId/fileServices/default/providers/Microsoft.Insights/metrics?api-version=2019-07-01&metricnames=FileCapacity&aggregation=Average&interval=PT1H&timespan=PT2H" + "&`$filter=FileShare eq '$ShareName'"
-        $r = Invoke-AzRestRetry -Method GET -Path $uri
-        if ($r.StatusCode -ne 200) { return $null }
+        $uri = "$AccountId/fileServices/default/providers/Microsoft.Insights/metrics?api-version=2019-07-01&metricnames=FileCapacity&aggregation=Average&interval=PT1H&timespan=PT6H&top=500" + "&`$filter=FileShare eq '*'"
+        $r = Invoke-AzRestRetry -Method GET -Path $uri -What 'Azure Monitor metrics'
+        if ($r.StatusCode -ne 200) { return $map }
         $m = @((($r.Content | ConvertFrom-Json).value)) | Select-Object -First 1
-        $pts = @($m.timeseries | ForEach-Object { $_.data } | Where-Object { $null -ne $_.average -and $_.average -gt 0 })
-        if ($pts.Count -gt 0) { return [Math]::Round(@($pts)[-1].average / 1GB, 1) }
+        foreach ($ts in @($m.timeseries)) {
+            $share = ''
+            foreach ($mv in @($ts.metadatavalues)) { if ("$($mv.name.value)" -ieq 'fileshare') { $share = "$($mv.value)".Trim().ToLowerInvariant() } }
+            if (-not $share) { continue }
+            $pts = @($ts.data | Where-Object { $null -ne $_.average -and $_.average -gt 0 })
+            if ($pts.Count -gt 0) { $map[$share] = [Math]::Round(@($pts)[-1].average / 1GB, 1) }
+        }
     } catch { }
-    $null
+    $map
 }
 # --- credential circuit breaker ---------------------------------------------------
 # Live failure mode (Don's Cloud Shell run 2026-08-07): mid-run, Cloud Shell's
@@ -1536,6 +1577,7 @@ function Confirm-AzureAuthAlive {
 }
 $storSkipped = [System.Collections.Generic.List[string]]::new()
 $storAuthSkipped = [System.Collections.Generic.List[string]]::new()
+$storStatsTimedOut = [System.Collections.Generic.List[string]]::new()   # v0.23.1: shares Azure could not size inside 100 s
 $censusShares = 0; $censusSized = 0
 $storAccts = @()
 try {
@@ -1547,6 +1589,7 @@ resources
 } catch {
     Write-Warn2 "Storage account inventory failed ($($_.Exception.Message)) - Azure Files profile storage not modeled."
 }
+if (@($storAccts).Count -gt 0) { Write-Info "      $(@($storAccts).Count) storage account(s) in scope. Share sizes come from the FileCapacity metric (one call per account); a share the metric does not report is sized on demand, which can take up to 100 s on a very large share." }
 $storNoFileService = 0
 foreach ($sa in $storAccts) {
     if ($script:AuthBroken) { $storAuthSkipped.Add($sa.name); continue }
@@ -1563,26 +1606,34 @@ foreach ($sa in $storAccts) {
         $isPremium = $sku -match '^(?i)Premium'
         $isV2 = $sku -match '(?i)V2_'
         $provisionedModel = $isPremium -or $isV2   # premium (v1/v2) and standardV2 bill PROVISIONED; v1 standard bills USED
-        $shResp = Invoke-AzRestRetry -Method GET -Path "$($sa.id)/fileServices/default/shares?api-version=2023-01-01"
+        $shResp = Invoke-AzRestRetry -Method GET -Path "$($sa.id)/fileServices/default/shares?api-version=2023-01-01" -What 'Azure Files'
         if ($shResp.StatusCode -ne 200) { continue }   # no file service or not visible
-        foreach ($sh in @((($shResp.Content | ConvertFrom-Json).value))) {
+        $candShares = @((($shResp.Content | ConvertFrom-Json).value) | Where-Object {
+            $smbShare = ($null -eq $_.properties.enabledProtocols) -or ("$($_.properties.enabledProtocols)" -match '(?i)smb')
+            $smbShare -and ($provisionedModel -or "$($_.name)" -match $profileNameRx) })
+        if ($candShares.Count -eq 0) { continue }
+        # v0.23.1: one metric call sizes every share on the account; stats only for the shares it does not report
+        $metricUsed = Get-FileShareUsedGbMap -AccountId $sa.id
+        foreach ($sh in $candShares) {
             $shName = "$($sh.name)"
-            $smb = ($null -eq $sh.properties.enabledProtocols) -or ("$($sh.properties.enabledProtocols)" -match '(?i)smb')
-            if (-not $smb) { continue }
-            if (-not ($provisionedModel -or $shName -match $profileNameRx)) { continue }
             $censusShares++
             $usedGb = $null; $usedSource = ''
-            try {
-                $stResp = Invoke-AzRestRetry -Method GET -Path "$($sa.id)/fileServices/default/shares/$($shName)?api-version=2023-01-01&`$expand=stats"
-                if ($stResp.StatusCode -ne 200) { $stResp = Invoke-AzRestRetry -Method GET -Path "$($sa.id)/fileServices/default/shares/$($shName)?api-version=2023-01-01&`$expand=stats" }
-                if ($stResp.StatusCode -eq 200) {
-                    $stProps = ($stResp.Content | ConvertFrom-Json).properties
-                    if ($null -ne $stProps.shareUsageBytes) { $usedGb = [Math]::Round($stProps.shareUsageBytes / 1GB, 1); $usedSource = 'stats' }
-                }
-            } catch { }
+            if ($metricUsed.ContainsKey($shName.ToLowerInvariant())) { $usedGb = $metricUsed[$shName.ToLowerInvariant()]; $usedSource = 'metrics' }
             if ($null -eq $usedGb) {
-                $usedGb = Get-FileShareUsedGbFromMetrics -AccountId $sa.id -ShareName $shName
-                if ($null -ne $usedGb) { $usedSource = 'metrics' }
+                try {
+                    $stResp = Invoke-AzRestRetry -Method GET -Path "$($sa.id)/fileServices/default/shares/$($shName)?api-version=2023-01-01&`$expand=stats" -What 'Azure Files' -TimeoutRetries 0
+                    if ($stResp.StatusCode -ne 200) { $stResp = Invoke-AzRestRetry -Method GET -Path "$($sa.id)/fileServices/default/shares/$($shName)?api-version=2023-01-01&`$expand=stats" -What 'Azure Files' -TimeoutRetries 0 }
+                    if ($stResp.StatusCode -eq 200) {
+                        $stProps = ($stResp.Content | ConvertFrom-Json).properties
+                        if ($null -ne $stProps.shareUsageBytes) { $usedGb = [Math]::Round($stProps.shareUsageBytes / 1GB, 1); $usedSource = 'stats' }
+                    }
+                } catch {
+                    $stMsg = ("$($_.Exception.Message)" -split "`r?`n")[0].Trim()
+                    if (Test-TimeoutError $stMsg) {
+                        $storStatsTimedOut.Add("$($sa.name)/$shName")
+                        Write-Info "      Azure did not finish sizing share $($sa.name)/$shName inside its 100 s limit (a very large share) and the FileCapacity metric has no value for it - the share is on the ledger without a used size."
+                    }
+                }
             }
             if ($null -ne $usedGb) { $censusSized++ }
             $provGb = if ($null -ne $sh.properties.shareQuota) { [int]$sh.properties.shareQuota } else { $null }
@@ -1823,7 +1874,7 @@ if ($storageCandidates.Count -gt 0) {
     Write-Info "Storage policy: all $($storageCandidates.Count) store(s) recorded in the storage ledger; the Modeler JSON carries host pools only (fsLogix off everywhere)."
 }
 $censusUnsized = $censusShares - $censusSized
-Write-Info "Storage census: $(@($storAccts).Count) account(s) found, $storNoFileService with no file service (not checked), $($storAuthSkipped.Count) blocked by the token failure, $($storSkipped.Count) skipped (slow/unreadable), $censusShares candidate store(s), $censusSized sized, $censusUnsized without a size."
+Write-Info "Storage census: $(@($storAccts).Count) account(s) found, $storNoFileService with no file service (not checked), $($storAuthSkipped.Count) blocked by the token failure, $($storSkipped.Count) skipped (slow/unreadable), $censusShares candidate store(s), $censusSized sized, $censusUnsized without a size$(if ($storStatsTimedOut.Count -gt 0) { " ($($storStatsTimedOut.Count) share(s) Azure could not size inside 100 s: $($storStatsTimedOut -join ', '))" })."
 $gap = 0.0
 foreach ($cand in ($storageCandidates | Where-Object { $_.Classification -in @('Profiles', 'Unknown') })) {
     if ($cand.BillingModel -eq 'Provisioned' -and $null -ne $cand.ProvisionedGb -and $null -ne $cand.UsedGb) { $gap += [Math]::Max(0, $cand.ProvisionedGb - $cand.UsedGb) }
@@ -2748,6 +2799,9 @@ try {
             hits = $script:Throttle.Hits; waitedSeconds = $script:Throttle.WaitedSeconds
             byService = $script:Throttle.Services
             recoveredOnSecondPass = @($script:Throttle.Recovered | ForEach-Object { @($_) -join ', ' })
+            transportRetries = $script:TransportRetries
+            clientTimeouts = $script:TimeoutHits   # v0.23.1: calls that outlived the Azure client's 100 s limit
+            sharesNotSizedInTime = @($storStatsTimedOut)
         }
     }
     Write-Utf8NoBom -FilePath $rawFile -Content ($raw | ConvertTo-Json -Depth 12)

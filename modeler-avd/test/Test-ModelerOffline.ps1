@@ -18,6 +18,12 @@ $anfPool2 = '/subscriptions/s2/resourcegroups/rg-anf/providers/microsoft.netapp/
 $saBlob  = '/subscriptions/s1/resourcegroups/rg-stor/providers/microsoft.storage/storageaccounts/stblobonly'   # v0.23: no file service, never listed
 $global:CostFilterSvcs = @()   # v0.23: ServiceName filter values seen on the s1 subscription query
 $global:DetailChargeTypeCalls = 0   # v0.23: detail queries that asked for the ChargeType grouping
+# v0.23.1: the Azure client's fixed 100 s limit. The first share LIST on stprofiles outlives it once (an ordinary call:
+# retried once, succeeds); the stats call on stgen/bigprofiles outlives it every time (no retry, the share is named).
+# The FileCapacity metric answers for stgen (userprofiles 150 GB, data 50 GB) and not at all for stprofiles (404).
+$global:ProfListCalls = 0
+$global:BigStatsCalls = 0
+$global:MetricMapCalls = 0
 # v0.20: two more pools sharing rg2 (density floor + single-session rule + shared-RG cost split)
 $poolTinyId   = '/subscriptions/s1/resourcegroups/rg2/providers/microsoft.desktopvirtualization/hostpools/PoolTiny'
 $poolSingleId = '/subscriptions/s1/resourcegroups/rg2/providers/microsoft.desktopvirtualization/hostpools/PoolSingle'
@@ -131,6 +137,17 @@ function Invoke-AzRestMethod {
         return [pscustomobject]@{ StatusCode = 200; Content = (@{ value = @() } | ConvertTo-Json -Depth 10) }
     }
     if ($Method -eq 'GET' -and $Path -like '*Microsoft.Insights/metrics*') {
+        if ($Path -match "FileShare eq '\*'") {
+            $global:MetricMapCalls++
+            if ($Path -like "$saGen*") {
+                $ts = @(
+                    @{ metadatavalues = @(@{ name = @{ value = 'fileshare'; localizedValue = 'FileShare' }; value = 'userprofiles' }); data = @(@{ timeStamp = '2026-08-05T12:00:00Z'; average = 160000000000 }, @{ timeStamp = '2026-08-05T13:00:00Z'; average = 161061273600 }) },
+                    @{ metadatavalues = @(@{ name = @{ value = 'fileshare'; localizedValue = 'FileShare' }; value = 'data' }); data = @(@{ timeStamp = '2026-08-05T13:00:00Z'; average = 53687091200 }) },
+                    @{ metadatavalues = @(@{ name = @{ value = 'fileshare'; localizedValue = 'FileShare' }; value = 'msixapps' }); data = @(@{ timeStamp = '2026-08-05T13:00:00Z' }) }
+                )
+                return [pscustomobject]@{ StatusCode = 200; Content = (@{ value = @(@{ name = @{ value = 'FileCapacity' }; timeseries = $ts }) } | ConvertTo-Json -Depth 12) }
+            }
+        }
         return [pscustomobject]@{ StatusCode = 404; Content = '{}' }   # metrics fallback not exercised offline
     }
     if ($Method -eq 'GET' -and $Path -like '*diagnosticSettings*') {
@@ -150,17 +167,21 @@ function Invoke-AzRestMethod {
         return [pscustomobject]@{ StatusCode = 200; Content = (@{ properties = @{ customerId = '11111111-2222-3333-4444-555555555555' } } | ConvertTo-Json -Depth 10) }
     }
     if ($Method -eq 'GET' -and $Path -like '*fileServices/default/shares/*') {
+        if ($Path -like '*bigprofiles*') { $global:BigStatsCalls++; throw [System.Threading.Tasks.TaskCanceledException]::new('The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.') }
         $used = if ($Path -like '*profiles01*') { 429496729600 } else { 214748364800 }   # 400GB / 200GB
         return [pscustomobject]@{ StatusCode = 200; Content = (@{ properties = @{ shareUsageBytes = $used } } | ConvertTo-Json -Depth 10) }
     }
     if ($Method -eq 'GET' -and $Path -like '*fileServices/default/shares*') {
         if ($Path -like "$saProf*") {
+            $global:ProfListCalls++
+            if ($global:ProfListCalls -eq 1) { throw [System.Threading.Tasks.TaskCanceledException]::new('The request was canceled due to the configured HttpClient.Timeout of 100 seconds elapsing.') }
             $v = @(@{ name = 'profiles01'; properties = @{ shareQuota = 1024; enabledProtocols = 'SMB' } })
         } else {
             $v = @(
                 @{ name = 'data';         properties = @{ shareQuota = 100; enabledProtocols = 'SMB' } },
                 @{ name = 'userprofiles'; properties = @{ shareQuota = 500; enabledProtocols = 'SMB' } },
-                @{ name = 'msixapps';     properties = @{ shareQuota = 300; enabledProtocols = 'SMB' } }
+                @{ name = 'msixapps';     properties = @{ shareQuota = 300; enabledProtocols = 'SMB' } },
+                @{ name = 'bigprofiles';  properties = @{ shareQuota = 5120; enabledProtocols = 'SMB' } }   # v0.23.1: stats never answer in time
             )
         }
         return [pscustomobject]@{ StatusCode = 200; Content = (@{ value = $v } | ConvertTo-Json -Depth 10) }
@@ -297,7 +318,7 @@ function Get-AzAccessToken {
 }
 function Invoke-RestMethod {
     param($Method, $Uri, $Headers, $ContentType, $Body, $TimeoutSec)
-    if ("$Uri" -match 'modeler-avd/VERSION') { return 'v0.23' }   # stale-copy self-check: report current
+    if ("$Uri" -match 'modeler-avd/VERSION') { return 'v0.23.1' }   # stale-copy self-check: report current
     if ("$Uri" -match 'prices\.azure\.com') {
         # v0.21: public retail prices by meter id. D8s v5 retail 0.2533/h (billed 0.2026 -> 20% under);
         # E20 LRS Disk retail 38.40/month (billed 30.60 -> 20.3% under); the files meter has no entry.
@@ -342,7 +363,7 @@ Remove-Item /tmp/test-model*.* -Force -ErrorAction SilentlyContinue
 $env:MODELER_FAST_RETRY = '1'   # v0.19: skip every throttle wait and the 90s cooldown in the harness
 & "$PSScriptRoot/../Get-NerdioModelerJson.ps1" -SkipDownload -OutFile /tmp/test-model.json -ModelName 'TEST'
 # snapshot run 1's counters, then run again with a token relay that never answers (v0.20)
-$run1 = @{ LaTokenCalls = $global:LaTokenCalls; CostS1SubCalls = $global:CostS1SubCalls; CostS2SubCalls = $global:CostS2SubCalls; CostAnfCalls = $global:CostAnfCalls; CostFilterRGs = @($global:CostFilterRGs); CostFilterSvcs = @($global:CostFilterSvcs); TenantCalls = $global:TenantCalls; HashWs1Calls = $global:HashWs1Calls; MeterCalls = $global:MeterCalls; DetailChargeTypeCalls = $global:DetailChargeTypeCalls }
+$run1 = @{ LaTokenCalls = $global:LaTokenCalls; CostS1SubCalls = $global:CostS1SubCalls; CostS2SubCalls = $global:CostS2SubCalls; CostAnfCalls = $global:CostAnfCalls; CostFilterRGs = @($global:CostFilterRGs); CostFilterSvcs = @($global:CostFilterSvcs); TenantCalls = $global:TenantCalls; HashWs1Calls = $global:HashWs1Calls; MeterCalls = $global:MeterCalls; DetailChargeTypeCalls = $global:DetailChargeTypeCalls; ProfListCalls = $global:ProfListCalls; BigStatsCalls = $global:BigStatsCalls; MetricMapCalls = $global:MetricMapCalls }
 # v0.21: the same tenant with -NoSlotMerge - the slot pools stay separate deployments
 $global:LaTokenCalls = 3; $global:CostS1SubCalls = 0; $global:CostS2SubCalls = 0; $global:CostAnfCalls = 0; $global:TenantCalls = 1; $global:HashWs1Calls = 1
 Write-Host "`n--- NO-MERGE RUN: -NoSlotMerge ---"
@@ -392,6 +413,7 @@ $lUser = $ledger | Where-Object { $_.Share -eq 'userprofiles' }
 $lMsix = $ledger | Where-Object { $_.Share -eq 'msixapps' }
 $lAnf  = $ledger | Where-Object { $_.Share -eq 'pool1' }
 $lAnf2 = $ledger | Where-Object { $_.Share -eq 'pool2' }
+$lBig  = $ledger | Where-Object { $_.Share -eq 'bigprofiles' }   # v0.23.1
 Remove-Item /tmp/zipcheck -Recurse -Force -ErrorAction SilentlyContinue
 $zipOk = Test-Path /tmp/test-model.zip
 if ($zipOk) { Expand-Archive /tmp/test-model.zip -DestinationPath /tmp/zipcheck -Force }
@@ -413,14 +435,14 @@ $checks = [ordered]@{
     'NO storage deployments at all'     = (@($m.deployments | Where-Object { $_.name -like '*FSLogix*' -or $_.name -like '*storage*' }).Count -eq 0)
     'every deployment fsLogix off'      = (@($m.deployments | Where-Object { $_.fsLogix.enabled -eq $true }).Count -eq 0)
     'data share never a candidate'      = (@($ledger | Where-Object { $_.Share -eq 'data' }).Count -eq 0)
-    'ledger: 5 rows, all classified'    = (@($ledger).Count -eq 5 -and @($ledger | Where-Object { $_.Classification }).Count -eq 5)
+    'ledger: 6 rows, all classified'    = (@($ledger).Count -eq 6 -and @($ledger | Where-Object { $_.Classification }).Count -eq 6)
     'ledger: profiles01 high logs-ip'   = ($lProf.Classification -eq 'Profiles' -and $lProf.Evidence -eq 'logs-ip' -and $lProf.Confidence -eq 'high' -and $lProf.ServesPools -eq 'PoolA')
     'ledger: userprofiles used-basis'   = ($lUser.Classification -eq 'Profiles' -and $lUser.BillingModel -eq 'Used' -and $lUser.Evidence -eq 'name-match')
     'ledger: msix classified appattach' = ($lMsix.Classification -eq 'AppAttach')
     'ledger: anf capacity pool 4096'    = ($lAnf.Classification -eq 'Profiles' -and $lAnf.ProvisionedGb -eq '4096' -and $lAnf.BillingUnit -match 'capacity pool' -and $lAnf.Notes -match 'anfprof')
     'ledger: stprofiles ActualMo 42'    = ($lProf.ActualMo -eq '42')
     'census line printed'               = ($log -match 'Storage census: 3 account\(s\) found, 1 with no file service \(not checked\), 0 blocked by the token failure, 0 skipped' -and $log -notmatch 'stblobonly')
-    'ledger-only policy line printed'   = ($log -match 'Storage policy: all 5 store\(s\) recorded in the storage ledger')
+    'ledger-only policy line printed'   = ($log -match 'Storage policy: all 6 store\(s\) recorded in the storage ledger')
     'ActualMo: PoolA 195.75 (id + naming)'  = ($rowPoolA.ActualMo -eq '195.75' -and $rowPoolA.ActualBasis -eq 'by id + host naming (hosts rebuilt)' -and $rowPoolA.Flags -match 'ActualMo includes 35 for 1 VM\(s\) \(and their disks\) named like this pool.s hosts that are not current hosts - hosts rebuilt since the billing month' -and $rowPoolA.Flags -notmatch 'split by host count')
     'ActualMo: rg2 shared stem split 15/15' = ($rowTiny.ActualMo -eq '35' -and $rowSingle.ActualMo -eq '25' -and $rowTiny.ActualBasis -eq 'by id + host naming (hosts rebuilt; part split across pools sharing a name pattern)' -and $rowSingle.Flags -match 'ActualMo includes 15 for 1 VM\(s\).*; 15 of it split by host count with other pools sharing the name pattern \(estimate\)')
     'ActualMo: empty pool blank basis'      = ($rowEmpty.ActualMo -eq '0' -and $rowEmpty.ActualBasis -eq '')
@@ -443,8 +465,8 @@ $checks = [ordered]@{
     'console log captured + clean'      = ($log -match 'Assembling deployments' -and $log -notmatch [char]27)
     'no raw-export failure in log'      = ($log -notmatch 'Raw data export failed' -and $log -match 'Raw decision data written')
     'counters exclude storage rows'     = ($log -match 'Usage found for 3 of 6 pool')
-    'rawdata sane + version + evidence' = ($null -ne $rawJson -and @($rawJson.pools).Count -eq 6 -and $rawJson.meta.version -eq 'v0.23' -and @($rawJson.storageCandidates).Count -eq 5 -and @($rawJson.mapEvidence).Count -ge 1)
-    'version is the first output line'  = ($log -match '(?m)^\[i\] Get-NerdioModelerJson v0\.23' -and ($log.IndexOf('Get-NerdioModelerJson v0.23') -lt $log.IndexOf('Signed in as')))
+    'rawdata sane + version + evidence' = ($null -ne $rawJson -and @($rawJson.pools).Count -eq 6 -and $rawJson.meta.version -eq 'v0.23.1' -and @($rawJson.storageCandidates).Count -eq 6 -and @($rawJson.mapEvidence).Count -ge 1)
+    'version is the first output line'  = ($log -match '(?m)^\[i\] Get-NerdioModelerJson v0\.23\.1' -and ($log.IndexOf('Get-NerdioModelerJson v0.23.1') -lt $log.IndexOf('Signed in as')))
     'mixed-size pool: mode wins'        = ($a.workload.vmSize -eq 'Standard_D8s_v5' -and $a.image.type -eq 1 -and $a.workload.disk.size -eq 128 -and $a.workload.disk.type -eq 'Premium_LRS')
     'no stale-copy warning (current)'   = ($log -notmatch 'THIS COPY IS STALE')
     'empty pool: out of JSON, reported' = (@($m.deployments | Where-Object { $_.name -like 'PoolEmpty*' }).Count -eq 0 -and @($m.deployments).Count -eq 4 -and $rowEmpty.Flags -match '^EMPTY - excluded' -and $rowEmpty.VmSize -eq '-' -and $rowEmpty.Window -eq '-' -and $rowEmpty.ActualMo -eq '0' -and @($rawJson.emptyPools).Count -eq 1 -and $rawJson.emptyPools[0].name -eq 'PoolEmpty' -and $log -match '1 EMPTY host pool\(s\) excluded' -and $log -match '4 deployments; 1 empty pool\(s\) excluded')
@@ -493,6 +515,10 @@ $checks = [ordered]@{
     'netapp: one UPD volume is not Profiles' = ($lAnf.Classification -eq 'Profiles' -and $lAnf2.Classification -eq 'Unknown' -and $lAnf2.Evidence -eq 'none')
     'hours: over-month VM reported'         = ($log -match '1 VM\(s\) report more billed hours than the month holds \(\d+ h; the most is 1440 h\), every one with SavingsPlan hours on it' -and $rawJson.hoursInMonth -ge 672 -and $rawJson.hoursInMonth -le 744 -and $log -match 'hoursInMonth is recorded so a reader caps')
     'hosts: assigned + unavailable counts'  = ($rowPoolA.Assigned -eq '' -and $rowPoolA.Unavailable -eq '1' -and $rowTiny.Unavailable -eq '0' -and $rowEmpty.Telemetry -eq 'empty' -and @($rawJson.hostStatus | Where-Object { $_.poolId -eq $poolAId.ToLower() -and $_.hosts -eq 3 -and $_.assigned -eq 1 -and $_.statuses.Unavailable -eq 1 -and $_.statuses.Available -eq 2 }).Count -eq 1 -and (Get-Content /tmp/zipcheck/test-model-rawdata.json -Raw) -notmatch 'assignedUser')
+    # ---- v0.23.1
+    'timeout: stats asked once, share named' = ($run1.BigStatsCalls -eq 1 -and $log -match 'Azure did not finish sizing share stgen/bigprofiles inside its 100 s limit' -and $log -notmatch 'transport error \(The request was canceled' -and $log -match 'Storage census: 3 account\(s\) found, 1 with no file service \(not checked\), 0 blocked by the token failure, 0 skipped \(slow/unreadable\), 6 candidate store\(s\), 3 sized, 3 without a size \(1 share\(s\) Azure could not size inside 100 s: stgen/bigprofiles\)' -and $lBig.UsedGb -eq '' -and $lBig.UsedSource -eq '' -and $lBig.ProvisionedGb -eq '5120' -and $lBig.Classification -eq 'Profiles' -and $rawJson.throttle.clientTimeouts -eq 2 -and @($rawJson.throttle.sharesNotSizedInTime).Count -eq 1 -and $rawJson.throttle.sharesNotSizedInTime[0] -eq 'stgen/bigprofiles')
+    'timeout: ordinary call tried once more' = ($run1.ProfListCalls -eq 2 -and $log -match "Azure Files call outlived the Azure client's 100 s limit \(The request was canceled due to the configured HttpClient\.Timeout of 100 seconds elapsing\.\) - Azure was still working on it; trying once more \(1 of 1\)" -and $lProf.UsedGb -eq '400' -and $lProf.UsedSource -eq 'stats' -and ([regex]::Matches($log, 'trying once more')).Count -eq 1)
+    'metric first: one call per account'    = ($run1.MetricMapCalls -eq 2 -and $lUser.UsedGb -eq '150' -and $lUser.UsedSource -eq 'metrics' -and $lMsix.UsedGb -eq '200' -and $lMsix.UsedSource -eq 'stats' -and (@($ledger | Where-Object { $_.Share -eq 'data' }).Count -eq 0) -and $log -match '3 storage account\(s\) in scope\. Share sizes come from the FileCapacity metric')
     'telemetry: why a pool has none'        = ($rowPoolA.Telemetry -eq 'logs' -and $rowTiny.Telemetry -eq 'no-setting' -and $rowTiny.Flags -match 'no telemetry \(users set to 1\): no diagnostic setting on the host pool' -and $rowSingle.Telemetry -eq 'no-connection-category' -and $rowSingle.Flags -match 'does not include the Connection log category' -and $row2PoolA.Telemetry -eq 'not-collected' -and @($rawJson.telemetry.poolDiagnostics).Count -eq 6 -and @($rawJson.telemetry.poolDiagnostics | Where-Object { $_.poolId -eq $poolSingleId.ToLower() -and $_.settings -eq 1 -and $_.workspaceSettings -eq 1 -and $_.connectionEnabled -eq $false }).Count -eq 1 -and @($rawJson.telemetry.poolDiagnostics | Where-Object { $_.poolId -eq $poolAId.ToLower() -and $_.settings -eq 2 -and $_.connectionEnabled -eq $true }).Count -eq 1)
 }
 $fail = 0
